@@ -67,6 +67,8 @@
     el.dataset.placeholder = placeholder;
     el.setAttribute("role", "textbox");
     el.setAttribute("aria-multiline", "true");
+    el.style.minWidth = "0";
+    el.style.minHeight = "44px";
     el.innerHTML = value || "";
     return el;
   }
@@ -75,7 +77,6 @@
     const headings = $("columnHeadings");
     if (!headings) return;
     const names = getNames();
-    headings.style.gridTemplateColumns = `repeat(${FIELD_COUNT}, minmax(0, 1fr)) auto`;
     headings.innerHTML =
       names.map((n) => `<div>${escapeHtml(n || "Unnamed field")}</div>`).join("") + "<div></div>";
   }
@@ -95,11 +96,13 @@
       const line = document.createElement("div");
       line.className = "card-row";
       line.dataset.id = row.id;
-      line.style.gridTemplateColumns = `repeat(${FIELD_COUNT}, minmax(0, 1fr)) auto`;
 
       row.fields.forEach((html, fieldIndex) => {
         const wrap = document.createElement("div");
         wrap.className = "field-wrap";
+        wrap.style.minWidth = "0";
+        wrap.style.flex = "1 1 0";
+
         const editor = makeEditor(
           html,
           `Card ${index + 1} · ${names[fieldIndex] || "Unnamed field"}`
@@ -551,7 +554,7 @@
 
   for (let i = 0; i < FIELD_COUNT; i++) {
     $("name" + i)?.addEventListener("input", () => {
-      renderRows();
+      renderColumnHeadings();
       scheduleSave();
     });
   }
