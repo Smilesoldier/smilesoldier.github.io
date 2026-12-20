@@ -1,318 +1,682 @@
 (() => {
   const STORAGE_KEY = "anki-batch-builder-v1";
-  const $ = (id) => document.getElementById(id);
-  const state = { rows: [], selectedTag: null, editingId: null, clozeCounter: 1, clozeOpen: null, dirty: false };
-  let saveTimer, toastTimer;
+  const DEFAULT_FIELDS = ["Front", "Back", "Extra"];
+  const MAX_AUTO_ADD_GAP_MS = 250;
+  const SCROLL_THRESHOLD_PX = 72;
+  const SAVE_DEBOUNCE_MS = 700;
 
-  const escapeHtml = (s) =>
-    String(s).replace(/[&<>"']/g, (c) => ({ "&": "&", "<": "<", ">": ">", '"': """, "'": "'" }[c]));
-  const cleanText = (s) => (s || "").trim();
+  const $ = (id) => document.getElementById(id);
+
+  const state = {
+    rows: [],
+    selectedTag: null,
+    editingId: null,
+    clozeCounter: 1,
+    clozeOpen: null,
+    dirty: false
+  };
+
+  let activeEditor = null;
+  let saveTimer = null;
+  let toastTimer = null;
+  let lastAutoAddAt = 0;
+
+  // --- Utilities ---
+
+  const ENTITY_MAP = {
+    "&": "&",
+    "<": "<",
+    ">": ">",
+    '"': """,
+    "'": "'"
+  };
+
+  function escapeHtml(value) {
+    return String(value ?? "").replace(/[&<>"']/g, (ch) => ENTITY_MAP[ch]);
+  }
+
+  function cleanText(value) {
+    return String(value ?? "").trim();
+  }
+
+  function makeId() {
+    return typeof crypto !== "undefined" && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+  }
 
   function notify(message) {
-    const el = $("toast"); el.textContent = message; el.classList.add("show");
-    clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
+    const el = $("toast");
+    if (!el) return;
+    el.textContent = message;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
   }
+
   function setStatus(message, saved = false) {
-    $("saveStatus").textContent = message;
-    $("saveStatus").style.color = saved ? "#39856a" : "#a07835";
+    const el = $("saveStatus");
+    if (!el) return;
+    el.textContent = message;
+    el.style.color = saved ? "#39856a" : "#a07835";
   }
-  function getNames() { return [0, 1, 2].map((i) => cleanText($("name" + i).value)); }
-  function newRow(fields = ["", "", ""]) {
-    return { id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random()), fields };
+
+  function getFieldNames() {
+    return [0, 1, 2].map((i) => cleanText($(`name${i}`)?.value));
   }
-  function makeEditor(value = "", placeholder = "Type, paste, or drop content…") {
-    const el = document.createElement("div");
-    el.className = "editable"; el.contentEditable = "true"; el.spellcheck = true;
-    el.dataset.placeholder = placeholder; el.setAttribute("role", "textbox"); el.setAttribute("aria-multiline", "true");
-    el.innerHTML = value || ""; return el;
+
+  function createRow(fields = ["", "", ""]) {
+    return {
+      id: makeId(),
+      fields: [0, 1, 2].map((i) => (typeof fields[i] === "string" ? fields[i] : ""))
+    };
   }
-  function renderRows() {
-    const host = $("rows"); host.innerHTML = "";
-    if (!state.rows.length) {
-      host.innerHTML = '<div class="empty-state">No cards in this batch. Add a row to begin.</div>';
-    }
-    state.rows.forEach((row, index) => {
-      const line = document.createElement("div"); line.className = "card-row"; line.dataset.id = row.id;
-      const fields = Array.isArray(row.fields) && row.fields.length === 3 ? row.fields : ["", "", ""];
-      row.fields = fields;
-      fields.forEach((html, fieldIndex) => {
-        const wrap = document.createElement("div"); wrap.className = "field-wrap";
-        const editor = makeEditor(html, `Card ${index + 1} · ${getNames()[fieldIndex] || "Unnamed field"}`);
-        editor.dataset.row = row.id; editor.dataset.field = fieldIndex;
-        editor.addEventListener("input", () => { row.fields[fieldIndex] = editor.innerHTML; scheduleSave(); });
-        editor.addEventListener("paste", handlePaste);
-        editor.addEventListener("keydown", handleEditorKeys);
-        wrap.appendChild(editor); line.appendChild(wrap);
-      });
-      const del = document.createElement("button");
-      del.className = "row-delete"; del.type = "button"; del.title = "Delete card"; del.setAttribute("aria-label", "Delete card"); del.textContent = "×";
-      del.addEventListener("click", () => {
-        state.rows = state.rows.filter((r) => r.id !== row.id);
-        if (!state.rows.length) state.rows = [newRow()];
-        renderRows(); scheduleSave();
-      });
-      line.appendChild(del); host.appendChild(line);
-    });
-    $("rowCount").textContent = `${state.rows.length} card${state.rows.length === 1 ? "" : "s"} in batch`;
-    $("columnHeadings").innerHTML = getNames().map((n) => `<div>${escapeHtml(n || "Unnamed field")}</div>`).join("") + "<div></div>";
+
+  function sanitizeRows(rows) {
+    if (!Array.isArray(rows) || rows.length === 0) return [createRow()];
+    const normalized = rows
+      .filter((row) => row && typeof row === "object")
+      .map((row) => ({
+        id: typeof row.id === "string" && row.id ? row.id : makeId(),
+        fields: [0, 1, 2].map((i) => (typeof row.fields?.[i] === "string" ? row.fields[i] : ""))
+      }));
+    return normalized.length ? normalized : [createRow()];
   }
-  function addRow(focus = true) {
-    state.rows.push(newRow()); renderRows(); scheduleSave();
-    if (focus === true) {
-      const editors = $("rows").querySelectorAll(".editable");
-      editors[editors.length - 3]?.focus();
-    }
+
+  // --- Editor Rendering & Focus ---
+
+  function createEditorElement(html, placeholder) {
+    const editor = document.createElement("div");
+    editor.className = "editable";
+    editor.contentEditable = "true";
+    editor.spellcheck = true;
+    editor.dataset.placeholder = placeholder;
+    editor.setAttribute("role", "textbox");
+    editor.setAttribute("aria-multiline", "true");
+    editor.innerHTML = html || "";
+    return editor;
   }
-  let lastAutoAddAt = 0;
-  function maybeAppendRowOnScroll() {
-    const distance = document.documentElement.scrollHeight - (window.scrollY + window.innerHeight);
-    if (distance > 72 || state.rows.length === 0) return;
-    const now = Date.now();
-    if (now - lastAutoAddAt < 250) return;
-    lastAutoAddAt = now;
-    addRow(false);
-  }
-  window.addEventListener("scroll", maybeAppendRowOnScroll, { passive: true });
-  function handlePaste(e) {
-    const items = [...(e.clipboardData?.items || [])];
-    const hasImage = items.some((item) => item.type.startsWith("image/"));
-    if (!hasImage) return;
-    e.preventDefault();
-    for (const item of items) {
-      if (item.type.startsWith("image/")) {
-        const file = item.getAsFile(); if (!file) continue;
-        const reader = new FileReader();
-        reader.onload = () => {
-          const img = document.createElement("img"); img.src = reader.result; img.alt = file.name || "Pasted image";
-          insertNodeAtCursor(img); updateActiveEditor();
-        };
-        reader.readAsDataURL(file);
-      }
-    }
-  }
-  let activeEditor = null;
-  document.addEventListener("focusin", (e) => { if (e.target.classList?.contains("editable")) activeEditor = e.target; });
-  function insertNodeAtCursor(node) {
-    const sel = window.getSelection();
-    if (sel && sel.rangeCount) {
-      const range = sel.getRangeAt(0);
-      range.deleteContents(); range.insertNode(node); range.setStartAfter(node); range.collapse(true);
-      sel.removeAllRanges(); sel.addRange(range);
-    } else {
-      activeEditor?.appendChild(node);
-    }
-  }
-  function updateActiveEditor() {
-    if (!activeEditor) return;
-    const row = state.rows.find((r) => r.id === activeEditor.dataset.row);
-    if (row) row.fields[Number(activeEditor.dataset.field)] = activeEditor.innerHTML;
+
+  function syncField(rowId, fieldIndex, editor) {
+    const row = state.rows.find((r) => r.id === rowId);
+    if (!row) return;
+    row.fields[fieldIndex] = editor.innerHTML;
     scheduleSave();
   }
-  function insertText(text) { if (!activeEditor) return; document.execCommand("insertText", false, text); updateActiveEditor(); }
-  function handleEditorKeys(e) {
-    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") {
+
+  function renderColumnHeadings() {
+    const host = $("columnHeadings");
+    if (!host) return;
+    const names = getFieldNames();
+    host.innerHTML =
+      names.map((name) => `<div>${escapeHtml(name || "Unnamed field")}</div>`).join("") +
+      "<div></div>";
+  }
+
+  function renderRows() {
+    const host = $("rows");
+    if (!host) return;
+
+    state.rows = sanitizeRows(state.rows);
+    const names = getFieldNames();
+    const fragment = document.createDocumentFragment();
+
+    state.rows.forEach((row, rowIndex) => {
+      const line = document.createElement("div");
+      line.className = "card-row";
+      line.dataset.id = row.id;
+
+      row.fields.forEach((html, fieldIndex) => {
+        const wrap = document.createElement("div");
+        wrap.className = "field-wrap";
+
+        const placeholder = `Card ${rowIndex + 1} · ${names[fieldIndex] || "Unnamed field"}`;
+        const editor = createEditorElement(html, placeholder);
+        editor.dataset.row = row.id;
+        editor.dataset.field = String(fieldIndex);
+
+        editor.addEventListener("input", () => syncField(row.id, fieldIndex, editor));
+        editor.addEventListener("paste", handlePaste);
+        editor.addEventListener("keydown", handleEditorKeydown);
+
+        wrap.appendChild(editor);
+        line.appendChild(wrap);
+      });
+
+      const del = document.createElement("button");
+      del.className = "row-delete";
+      del.type = "button";
+      del.title = "Delete card";
+      del.setAttribute("aria-label", "Delete card");
+      del.textContent = "×";
+      del.addEventListener("click", () => {
+        state.rows = state.rows.filter((r) => r.id !== row.id);
+        if (!state.rows.length) state.rows = [createRow()];
+        renderRows();
+        scheduleSave();
+      });
+
+      line.appendChild(del);
+      fragment.appendChild(line);
+    });
+
+    host.replaceChildren(fragment);
+
+    const countEl = $("rowCount");
+    if (countEl) {
+      countEl.textContent = `${state.rows.length} card${state.rows.length === 1 ? "" : "s"} in batch`;
+    }
+    renderColumnHeadings();
+  }
+
+  function focusEditorEnd(editor) {
+    if (!editor) return;
+    editor.focus();
+    activeEditor = editor;
+    const sel = window.getSelection();
+    if (!sel) return;
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    range.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  function addRow(shouldFocus = true) {
+    const row = createRow();
+    state.rows.push(row);
+    renderRows();
+    scheduleSave();
+    if (shouldFocus) {
+      const target = $("rows")?.querySelector(`.card-row[data-id="${row.id}"] .editable[data-field="0"]`);
+      focusEditorEnd(target);
+    }
+  }
+
+  function moveToNextCardFirstField(editor) {
+    const rowId = editor?.dataset?.row;
+    const fieldIndex = Number(editor?.dataset?.field);
+    const idx = state.rows.findIndex((r) => r.id === rowId);
+    if (idx === -1) return;
+
+    if (!Number.isNaN(fieldIndex)) {
+      state.rows[idx].fields[fieldIndex] = editor.innerHTML;
+    }
+
+    let nextRow = state.rows[idx + 1];
+    if (!nextRow) {
+      nextRow = createRow();
+      state.rows.push(nextRow);
+      renderRows();
+    }
+
+    scheduleSave();
+    const nextEditor = $("rows")?.querySelector(
+      `.card-row[data-id="${nextRow.id}"] .editable[data-field="0"]`
+    );
+    focusEditorEnd(nextEditor);
+  }
+
+  // --- Clipboard & Image Paste ---
+
+  function insertNodeAtRange(node) {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0);
+      range.deleteContents();
+      range.insertNode(node);
+      const after = document.createRange();
+      after.setStartAfter(node);
+      after.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(after);
+    } else if (activeEditor) {
+      activeEditor.appendChild(node);
+    }
+  }
+
+  function handlePaste(e) {
+    const items = [...(e.clipboardData?.items || [])];
+    const imageItems = items.filter((item) => item.type.startsWith("image/"));
+    if (!imageItems.length) return; // Native rich-text paste handles text/HTML.
+
+    e.preventDefault();
+    const editor = e.currentTarget;
+    activeEditor = editor;
+
+    imageItems.forEach((item) => {
+      const file = item.getAsFile();
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = document.createElement("img");
+        img.src = String(reader.result || "");
+        img.alt = file.name || "Pasted image";
+        insertNodeAtRange(img);
+        syncField(editor.dataset.row, Number(editor.dataset.field), editor);
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  // --- Retype-Cloze (Rich-Formatting Preserving) ---
+
+  function findOwningEditor(node) {
+    if (!node) return null;
+    const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+    const editor = el?.closest?.(".editable") || null;
+    return editor && $("rows")?.contains(editor) ? editor : null;
+  }
+
+  function allocateClozeNumber(editor, reuseSame) {
+    const text = editor.textContent || "";
+    const matches = [...text.matchAll(/\{\{c(\d+)::/g)].map((m) => Number(m[1]));
+    const highestInField = matches.length ? Math.max(...matches) : 0;
+
+    if (reuseSame) {
+      const num = Math.max(1, highestInField || state.clozeCounter - 1 || 1);
+      state.clozeCounter = Math.max(state.clozeCounter, num + 1);
+      return num;
+    }
+
+    const num = Math.max(state.clozeCounter, highestInField + 1);
+    state.clozeCounter = num + 1;
+    return num;
+  }
+
+  function serializeSelectionHtml(range) {
+    const wrapper = document.createElement("div");
+    wrapper.appendChild(range.cloneContents());
+    return wrapper.innerHTML;
+  }
+
+  function retypeSelectionWithCloze(editor, reuseSame = false) {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return false;
+    const range = sel.getRangeAt(0);
+    if (range.collapsed) return false;
+
+    const startEditor = findOwningEditor(range.startContainer);
+    const endEditor = findOwningEditor(range.endContainer);
+    if (!startEditor || startEditor !== endEditor || startEditor !== editor) return false;
+
+    const richHtml = serializeSelectionHtml(range);
+    if (!richHtml && !range.toString().length) return false;
+
+    const clozeNum = allocateClozeNumber(editor, reuseSame);
+    const wrappedHtml = `{{c${clozeNum}::${richHtml}}}`;
+
+    // Delete highlighted content, then re-insert wrapped HTML as a fresh fragment.
+    range.deleteContents();
+    const fragment = range.createContextualFragment(wrappedHtml);
+    const lastInserted = fragment.lastChild;
+    range.insertNode(fragment);
+
+    if (lastInserted) {
+      const caret = document.createRange();
+      caret.setStartAfter(lastInserted);
+      caret.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(caret);
+    }
+
+    syncField(editor.dataset.row, Number(editor.dataset.field), editor);
+    return true;
+  }
+
+  function insertPlainAtSelection(editor, text) {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
+    const range = sel.getRangeAt(0);
+    range.deleteContents();
+    const node = document.createTextNode(text);
+    range.insertNode(node);
+
+    const caret = document.createRange();
+    caret.setStartAfter(node);
+    caret.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(caret);
+    syncField(editor.dataset.row, Number(editor.dataset.field), editor);
+  }
+
+  function handleEditorKeydown(e) {
+    const editor = e.currentTarget;
+    const hasModifier = e.ctrlKey || e.metaKey;
+
+    // Ctrl+Enter / Cmd+Enter -> jump to field 0 of next card (create if needed)
+    if (hasModifier && !e.altKey && !e.shiftKey && e.key === "Enter") {
       e.preventDefault();
+      e.stopPropagation();
+      moveToNextCardFirstField(editor);
+      return;
+    }
+
+    // Ctrl+Shift+C (sequential) / Ctrl+Alt+Shift+C (same number)
+    if (hasModifier && e.shiftKey && e.key.toLowerCase() === "c") {
+      e.preventDefault();
+      e.stopPropagation();
+
+      const reuseSame = Boolean(e.altKey);
+      const sel = window.getSelection();
+      const hasSelection = sel && sel.rangeCount > 0 && !sel.getRangeAt(0).collapsed;
+
+      if (hasSelection) {
+        retypeSelectionWithCloze(editor, reuseSame);
+        state.clozeOpen = null;
+        return;
+      }
+
+      // Unselected fallback: toggle open/close cloze markers like Anki.
       if (state.clozeOpen !== null) {
-        insertText("}}"); state.clozeOpen = null;
-      } else if (e.altKey) {
-        const number = Math.max(1, state.clozeCounter - 1);
-        insertText(`{{c${number}::`);
-        state.clozeOpen = number;
+        insertPlainAtSelection(editor, "}}");
+        state.clozeOpen = null;
       } else {
-        const number = state.clozeCounter++;
-        insertText(`{{c${number}::`); state.clozeOpen = number;
+        const num = allocateClozeNumber(editor, reuseSame);
+        insertPlainAtSelection(editor, `{{c${num}::`);
+        state.clozeOpen = num;
       }
     }
   }
-  function scheduleSave() { state.dirty = true; setStatus("Unsaved changes"); clearTimeout(saveTimer); saveTimer = setTimeout(saveAll, 700); }
-  function snapshot() {
-    return { version: 1, fields: getNames(), tags: $("tagInput").value, rows: state.rows, savedAt: new Date().toISOString() };
-  }
-  function saveAll() {
-    try {
-      const data = loadLibrary(); const current = snapshot();
-      if (state.editingId) {
-        const i = data.cards.findIndex((c) => c.id === state.editingId);
-        if (i >= 0) data.cards[i] = { ...data.cards[i], ...current, id: state.editingId };
-        else data.cards.push({ ...current, id: state.editingId });
-      } else if (state.rows.some((r) => r.fields.some((v) => cleanText(v)))) {
-        state.editingId = crypto.randomUUID ? crypto.randomUUID() : String(Date.now());
-        data.cards.push({ ...current, id: state.editingId });
-      }
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-      state.dirty = false; setStatus("Saved locally", true); renderTagTree(data);
-      $("cardCount").textContent = `${data.cards.length} saved`;
-    } catch (err) {
-      setStatus("Save failed"); notify("Could not save. Browser storage may be full."); console.error(err);
-    }
-  }
+
+  // --- Persistence & Hierarchical Tag Tree ---
+
   function loadLibrary() {
     try {
-      const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{"cards":[]}');
-      return { cards: Array.isArray(parsed.cards) ? parsed.cards : [] };
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return { cards: [] };
+      const parsed = JSON.parse(raw);
+      return { cards: Array.isArray(parsed?.cards) ? parsed.cards : [] };
     } catch {
       return { cards: [] };
     }
   }
-  function parseTags(value) { return value.split(",").map((t) => t.trim()).filter(Boolean); }
-  function renderTagTree(data = loadLibrary()) {
+
+  function buildSnapshot() {
+    return {
+      version: 1,
+      fields: getFieldNames(),
+      tags: $("tagInput")?.value || "",
+      rows: state.rows,
+      savedAt: new Date().toISOString()
+    };
+  }
+
+  function saveAll() {
+    try {
+      const library = loadLibrary();
+      const current = buildSnapshot();
+      const hasContent = state.rows.some((r) => r.fields.some((v) => cleanText(v)));
+
+      if (state.editingId) {
+        const idx = library.cards.findIndex((c) => c.id === state.editingId);
+        const record = { ...(idx >= 0 ? library.cards[idx] : {}), ...current, id: state.editingId };
+        if (idx >= 0) library.cards[idx] = record;
+        else library.cards.push(record);
+      } else if (hasContent) {
+        state.editingId = makeId();
+        library.cards.push({ ...current, id: state.editingId });
+      }
+
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(library));
+      state.dirty = false;
+      setStatus("Saved locally", true);
+      renderTagTree(library);
+    } catch (err) {
+      setStatus("Save failed");
+      notify("Could not save. Browser storage may be full.");
+      console.error(err);
+    }
+  }
+
+  function scheduleSave() {
+    state.dirty = true;
+    setStatus("Unsaved changes");
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveAll, SAVE_DEBOUNCE_MS);
+  }
+
+  function parseTags(value) {
+    return String(value || "")
+      .split(",")
+      .map((t) => t.trim())
+      .filter(Boolean);
+  }
+
+  function countDescendantCards(nodes) {
+    return Object.values(nodes).reduce(
+      (sum, node) => sum + node._cards.length + countDescendantCards(node._children),
+      0
+    );
+  }
+
+  function renderTagTree(library = loadLibrary()) {
+    const host = $("tagTree");
+    const countEl = $("cardCount");
+    if (countEl) countEl.textContent = `${library.cards.length} saved`;
+    if (!host) return;
+
     const root = {};
-    data.cards.forEach((card) => parseTags(card.tags || "").forEach((path) => {
-      let node = root;
-      path.split("::").map((s) => s.trim()).filter(Boolean).forEach((part) => {
-        node[part] ||= { _cards: [], _children: {} };
-        node[part]._cards.push(card);
-        node = node[part]._children;
+    library.cards.forEach((card) => {
+      parseTags(card.tags).forEach((path) => {
+        let cursor = root;
+        path
+          .split("::")
+          .map((part) => part.trim())
+          .filter(Boolean)
+          .forEach((part) => {
+            cursor[part] ||= { _cards: [], _children: {} };
+            cursor[part]._cards.push(card);
+            cursor = cursor[part]._children;
+          });
       });
-    }));
-    const build = (nodes, prefix = "") => Object.entries(nodes)
-      .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
-      .map(([name, node]) => {
-        const path = prefix ? `${prefix}::${name}` : name;
-        const total = node._cards.length + countChildren(node._children);
-        return `<div class="tag-node"><div class="tag-line ${state.selectedTag === path ? "active" : ""}" data-tag="${escapeHtml(path)}"><span class="caret">${Object.keys(node._children).length ? "▾" : "•"}</span><span class="tag-label">${escapeHtml(name)}</span><span class="tag-count">${total}</span></div><div class="tag-children">${build(node._children, path)}</div></div>`;
-      }).join("");
-    $("tagTree").innerHTML = Object.keys(root).length ? build(root) : '<div class="empty-state">Tags you save will appear here.</div>';
-    $("tagTree").querySelectorAll("[data-tag]").forEach((el) => el.addEventListener("click", () => showTag(el.dataset.tag)));
-    $("cardCount").textContent = `${data.cards.length} saved`;
+    });
+
+    const buildHtml = (nodes, prefix = "") =>
+      Object.entries(nodes)
+        .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
+        .map(([name, node]) => {
+          const fullPath = prefix ? `${prefix}::${name}` : name;
+          const hasChildren = Object.keys(node._children).length > 0;
+          const total = node._cards.length + countDescendantCards(node._children);
+          const activeClass = state.selectedTag === fullPath ? "active" : "";
+          return (
+            `<div class="tag-node">` +
+            `<div class="tag-line ${activeClass}" data-tag="${escapeHtml(fullPath)}">` +
+            `<span class="caret">${hasChildren ? "▾" : "•"}</span>` +
+            `<span class="tag-label">${escapeHtml(name)}</span>` +
+            `<span class="tag-count">${total}</span>` +
+            `</div>` +
+            `<div class="tag-children">${buildHtml(node._children, fullPath)}</div>` +
+            `</div>`
+          );
+        })
+        .join("");
+
+    const keys = Object.keys(root);
+    host.innerHTML = keys.length
+      ? buildHtml(root)
+      : '<div class="empty-state">Tags you save will appear here.</div>';
+
+    host.querySelectorAll("[data-tag]").forEach((el) => {
+      el.addEventListener("click", () => selectTag(el.dataset.tag));
+    });
   }
-  function countChildren(nodes) { return Object.values(nodes).reduce((n, node) => n + node._cards.length + countChildren(node._children), 0); }
-  function showTag(path) {
-    state.selectedTag = path; const data = loadLibrary();
-    const matches = data.cards.filter((c) => parseTags(c.tags || "").some((t) => t === path || t.startsWith(path + "::")));
-    renderTagTree(data); $("editorTitle").textContent = path;
-    if (!matches.length) { notify("No saved cards under this tag."); return; }
-    const card = matches[matches.length - 1]; loadCard(card);
-    notify(`${matches.length} card${matches.length === 1 ? "" : "s"} found · loaded most recent`);
-  }
+
   function loadCard(card) {
     state.editingId = card.id;
-    state.rows = Array.isArray(card.rows) && card.rows.length ? card.rows : [newRow()];
-    [0, 1, 2].forEach((i) => { $("name" + i).value = card.fields?.[i] ?? ["Front", "Back", "Extra"][i]; });
-    $("tagInput").value = card.tags || ""; $("editorTitle").textContent = "Saved card batch"; renderRows();
+    state.rows = sanitizeRows(card.rows);
+    [0, 1, 2].forEach((i) => {
+      const input = $(`name${i}`);
+      if (input) input.value = card.fields?.[i] ?? DEFAULT_FIELDS[i];
+    });
+    const tagInput = $("tagInput");
+    if (tagInput) tagInput.value = card.tags || "";
+    const titleEl = $("editorTitle");
+    if (titleEl) titleEl.textContent = "Saved card batch";
+    renderRows();
   }
-  function startNew() {
-    if (state.dirty) saveAll();
-    state.editingId = null; state.rows = [newRow()]; state.clozeCounter = 1; state.clozeOpen = null;
-    $("editorTitle").textContent = "New batch"; $("tagInput").value = ""; renderRows(); scheduleSave();
-  }
-  function csvEscape(value, delimiter) {
-    let s = String(value ?? "").replace(/\r\n/g, "\n");
-    if (s.includes('"') || s.includes("\n") || s.includes(delimiter)) s = '"' + s.replace(/"/g, '""') + '"';
-    return s;
-  }
-  function exportCSV() {
-    const names = getNames(), delimiter = $("delimiter").value;
-    const rows = state.rows.filter((r) => r.fields.some((v) => cleanText(v)));
-    const active = names.map((name, i) => ({ name, index: i })).filter((x) => x.name || rows.some((r) => cleanText(r.fields[x.index])));
-    if (!active.length || !rows.length) { notify("Add card content before exporting."); return; }
-    const lines = [active.map((x) => csvEscape(x.name, delimiter)).join(delimiter)];
-    rows.forEach((row) => lines.push(active.map((x) => csvEscape(row.fields[x.index] || "", delimiter)).join(delimiter)));
-    const blob = new Blob(["\uFEFF" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob), a = document.createElement("a");
-    a.href = url; a.download = "anki-cards.csv"; a.click(); URL.revokeObjectURL(url);
-    notify(`Exported ${rows.length} card${rows.length === 1 ? "" : "s"}.`);
-  }
-  [0, 1, 2].forEach((i) => $("name" + i).addEventListener("input", () => { renderRows(); scheduleSave(); }));
-  $("tagInput").addEventListener("input", scheduleSave);
-  $("saveBtn").addEventListener("click", () => { saveAll(); notify("Saved in this browser."); });
-  $("newBtn").addEventListener("click", startNew);
-  $("addRowBtn").addEventListener("click", () => addRow(true));
-  $("addRowBottom").addEventListener("click", () => addRow(true));
-  $("exportBtn").addEventListener("click", exportCSV);
-  $("allCardsBtn").addEventListener("click", () => {
-    state.selectedTag = null; renderTagTree(); const d = loadLibrary();
-    if (d.cards.length) { loadCard(d.cards[d.cards.length - 1]); $("editorTitle").textContent = "Most recent saved batch"; }
-    else notify("No saved cards yet.");
-  });
-  $("addTagBtn").addEventListener("click", () => {
-    const tag = prompt("Enter a hierarchical tag (example: MGH::01_Cardiology::01_ACLS):");
-    if (tag) { $("tagInput").value = $("tagInput").value ? $("tagInput").value + ", " + tag : tag; scheduleSave(); }
-  });
-  window.addEventListener("beforeunload", () => { if (state.dirty) saveAll(); });
 
-  const saved = loadLibrary(); renderTagTree(saved); $("cardCount").textContent = `${saved.cards.length} saved`;
-  state.rows = [newRow()]; renderRows();
-  const latest = saved.cards[saved.cards.length - 1];
-  if (latest) { loadCard(latest); $("editorTitle").textContent = "Continue editing"; setStatus("Saved locally", true); }
-
-  // === BEGIN RETYPE-CLOZE FEATURE (CONTAINED) ===
-  (() => {
-    const host = $("rows");
-    if (!host || host.dataset.retypeClozeBound) return;
-    host.dataset.retypeClozeBound = "1";
-
-    function getEditor(node) {
-      if (!node) return null;
-      const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
-      const ed = el?.closest?.(".editable");
-      return ed && host.contains(ed) ? ed : null;
-    }
-
-    function nextClozeNum(editor, reuseSame) {
-      const nums = [...(editor.textContent || "").matchAll(/\{\{c(\d+)::/g)].map((m) => Number(m[1]));
-      const maxNum = nums.length ? Math.max(...nums) : 0;
-      const num = reuseSame ? Math.max(1, maxNum || state.clozeCounter - 1 || 1) : Math.max(1, maxNum + 1);
-      state.clozeCounter = num + 1;
-      return num;
-    }
-
-    function retypeSelectionWithCloze(reuseSame = false) {
-      const sel = window.getSelection();
-      if (!sel || sel.rangeCount === 0) return false;
-      const range = sel.getRangeAt(0);
-      if (range.collapsed) return false;
-
-      const startEd = getEditor(range.startContainer);
-      const endEd = getEditor(range.endContainer);
-      const editor = startEd && startEd === endEd ? startEd : null;
-      if (!editor) return false;
-
-      const selectedText = range.toString();
-      if (!selectedText) return false;
-
-      const num = nextClozeNum(editor, reuseSame);
-      const wrapped = `{{c${num}::${selectedText}}}`;
-
-      range.deleteContents();
-      const textNode = document.createTextNode(wrapped);
-      range.insertNode(textNode);
-
-      const caret = document.createRange();
-      caret.setStartAfter(textNode);
-      caret.collapse(true);
-      sel.removeAllRanges();
-      sel.addRange(caret);
-
-      const row = state.rows.find((r) => r.id === editor.dataset.row);
-      const fieldIdx = Number(editor.dataset.field);
-      if (row && !Number.isNaN(fieldIdx)) {
-        row.fields[fieldIdx] = editor.innerHTML;
-        scheduleSave();
-      }
-      return true;
-    }
-
-    window.addEventListener(
-      "keydown",
-      (e) => {
-        if (!e.shiftKey || (e.code !== "KeyC" && e.key?.toLowerCase() !== "c")) return;
-        const isCtrl = (e.ctrlKey || e.metaKey) && !e.altKey;
-        const isCtrlAlt = (e.ctrlKey || e.metaKey) && e.altKey;
-        const isAltFallback = e.altKey && !e.ctrlKey && !e.metaKey;
-        if (!isCtrl && !isCtrlAlt && !isAltFallback) return;
-
-        const sel = window.getSelection();
-        if (!sel || sel.rangeCount === 0 || sel.getRangeAt(0).collapsed) return;
-
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        retypeSelectionWithCloze(isCtrlAlt);
-      },
-      true
+  function selectTag(path) {
+    state.selectedTag = path;
+    const library = loadLibrary();
+    const matches = library.cards.filter((card) =>
+      parseTags(card.tags).some((t) => t === path || t.startsWith(`${path}::`))
     );
+    renderTagTree(library);
+    const titleEl = $("editorTitle");
+    if (titleEl) titleEl.textContent = path;
 
-    window.__ankiRetypeCloze = retypeSelectionWithCloze;
-  })();
-  // === END RETYPE-CLOZE FEATURE (CONTAINED) ===
+    if (!matches.length) {
+      notify("No saved cards under this tag.");
+      return;
+    }
+    loadCard(matches[matches.length - 1]);
+    notify(`${matches.length} card${matches.length === 1 ? "" : "s"} found · loaded most recent`);
+  }
+
+  function startNewBatch() {
+    if (state.dirty) saveAll();
+    state.editingId = null;
+    state.rows = [createRow()];
+    state.clozeCounter = 1;
+    state.clozeOpen = null;
+    const tagInput = $("tagInput");
+    if (tagInput) tagInput.value = "";
+    const titleEl = $("editorTitle");
+    if (titleEl) titleEl.textContent = "New batch";
+    renderRows();
+    scheduleSave();
+  }
+
+  // --- CSV Export ---
+
+  function escapeCsvCell(value, delimiter) {
+    const normalized = String(value ?? "").replace(/\r\n/g, "\n");
+    if (
+      normalized.includes('"') ||
+      normalized.includes("\n") ||
+      normalized.includes(delimiter)
+    ) {
+      return `"${normalized.replace(/"/g, '""')}"`;
+    }
+    return normalized;
+  }
+
+  function exportCSV() {
+    const names = getFieldNames();
+    const delimiter = $("delimiter")?.value || ",";
+    const nonEmptyRows = state.rows.filter((r) => r.fields.some((v) => cleanText(v)));
+
+    // Exclude columns whose heading is blank AND have no text in any exported row.
+    const activeColumns = names
+      .map((name, index) => ({ name, index }))
+      .filter(
+        ({ name, index }) =>
+          Boolean(name) || nonEmptyRows.some((row) => cleanText(row.fields[index]))
+      );
+
+    if (!activeColumns.length || !nonEmptyRows.length) {
+      notify("Add card content before exporting.");
+      return;
+    }
+
+    const lines = [
+      activeColumns.map((col) => escapeCsvCell(col.name, delimiter)).join(delimiter)
+    ];
+
+    nonEmptyRows.forEach((row) => {
+      const cells = activeColumns.map((col) =>
+        escapeCsvCell(row.fields[col.index] || "", delimiter)
+      );
+      lines.push(cells.join(delimiter));
+    });
+
+    const blob = new Blob(["\uFEFF" + lines.join("\r\n")], {
+      type: "text/csv;charset=utf-8"
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "anki-cards.csv";
+    link.click();
+    URL.revokeObjectURL(url);
+
+    notify(`Exported ${nonEmptyRows.length} card${nonEmptyRows.length === 1 ? "" : "s"}.`);
+  }
+
+  // --- Event Wiring & Boot ---
+
+  function maybeAppendRowOnScroll() {
+    const distance =
+      document.documentElement.scrollHeight - (window.scrollY + window.innerHeight);
+    if (distance > SCROLL_THRESHOLD_PX || state.rows.length === 0) return;
+    const now = Date.now();
+    if (now - lastAutoAddAt < MAX_AUTO_ADD_GAP_MS) return;
+    lastAutoAddAt = now;
+    addRow(false);
+  }
+
+  document.addEventListener("focusin", (e) => {
+    if (e.target?.classList?.contains("editable")) {
+      activeEditor = e.target;
+    }
+  });
+
+  [0, 1, 2].forEach((i) => {
+    $(`name${i}`)?.addEventListener("input", () => {
+      renderRows();
+      scheduleSave();
+    });
+  });
+
+  $("tagInput")?.addEventListener("input", scheduleSave);
+  $("saveBtn")?.addEventListener("click", () => {
+    saveAll();
+    notify("Saved in this browser.");
+  });
+  $("newBtn")?.addEventListener("click", startNewBatch);
+  $("addRowBtn")?.addEventListener("click", () => addRow(true));
+  $("addRowBottom")?.addEventListener("click", () => addRow(true));
+  $("exportBtn")?.addEventListener("click", exportCSV);
+
+  $("allCardsBtn")?.addEventListener("click", () => {
+    state.selectedTag = null;
+    const library = loadLibrary();
+    renderTagTree(library);
+    if (library.cards.length) {
+      loadCard(library.cards[library.cards.length - 1]);
+      const titleEl = $("editorTitle");
+      if (titleEl) titleEl.textContent = "Most recent saved batch";
+    } else {
+      notify("No saved cards yet.");
+    }
+  });
+
+  $("addTagBtn")?.addEventListener("click", () => {
+    const tag = prompt("Enter a hierarchical tag (example: MGH::01_Cardiology::01_ACLS):");
+    const input = $("tagInput");
+    if (!tag || !input) return;
+    input.value = input.value ? `${input.value}, ${tag}` : tag;
+    scheduleSave();
+  });
+
+  window.addEventListener("scroll", maybeAppendRowOnScroll, { passive: true });
+  window.addEventListener("beforeunload", () => {
+    if (state.dirty) saveAll();
+  });
+
+  // Initial mount
+  const initialLibrary = loadLibrary();
+  state.rows = [createRow()];
+  renderTagTree(initialLibrary);
+  renderRows();
+
+  const latestCard = initialLibrary.cards[initialLibrary.cards.length - 1];
+  if (latestCard) {
+    loadCard(latestCard);
+    const titleEl = $("editorTitle");
+    if (titleEl) titleEl.textContent = "Continue editing";
+    setStatus("Saved locally", true);
+  }
 })();
