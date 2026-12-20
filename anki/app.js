@@ -208,8 +208,10 @@
     if (!rowsHost || rowsHost.getAttribute(CLOZE_ATTR)) return;
     rowsHost.setAttribute(CLOZE_ATTR, "true");
 
-    let lastSnapshot = null;
-    let armedGuard = null;
+    let lastRange = null;
+    let lastEditor = null;
+    let guardUntil = 0;
+    let guardEditor = null;
 
     function isClozeShortcut(e) {
       const mod = e.ctrlKey || e.metaKey;
@@ -224,34 +226,22 @@
       return editor && rowsHost.contains(editor) ? editor : null;
     }
 
-    function captureSelectionSnapshot() {
+    function recordRange() {
       const sel = window.getSelection();
       if (!sel || sel.rangeCount === 0) return;
       const range = sel.getRangeAt(0);
-      if (range.collapsed) return;
+      if (range.collapsed || !range.toString().length) return;
       const editor = findEditorFromNode(range.commonAncestorContainer) || findEditorFromNode(sel.anchorNode);
       if (!editor) return;
-      const text = range.toString();
-      if (!text.length) return;
-      const temp = document.createElement("div");
-      temp.appendChild(range.cloneContents());
-      lastSnapshot = {
-        editor,
-        rowId: editor.dataset.row,
-        fieldIdx: Number(editor.dataset.field),
-        htmlBefore: editor.innerHTML,
-        text,
-        html: temp.innerHTML,
-        range: range.cloneRange(),
-        at: Date.now()
-      };
+      lastRange = range.cloneRange();
+      lastEditor = editor;
     }
 
-    document.addEventListener("selectionchange", captureSelectionSnapshot, true);
-    rowsHost.addEventListener("mouseup", captureSelectionSnapshot, true);
-    rowsHost.addEventListener("keyup", captureSelectionSnapshot, true);
+    document.addEventListener("selectionchange", recordRange, true);
+    rowsHost.addEventListener("mouseup", recordRange, true);
+    rowsHost.addEventListener("keyup", recordRange, true);
 
-    function syncRowFromEditor(editor) {
+    function syncRow(editor) {
       const rowId = editor?.dataset?.row;
       const fieldIdx = Number(editor?.dataset?.field);
       if (!rowId || Number.isNaN(fieldIdx)) return;
@@ -261,56 +251,46 @@
       scheduleSave();
     }
 
-    function applyClozeWrap(snap, reuseNumber) {
-      const editor = snap.editor?.isConnected
-        ? snap.editor
-        : rowsHost.querySelector(`.editable[data-row="${snap.rowId}"][data-field="${snap.fieldIdx}"]`);
-      if (!editor) return false;
+    function wrapRange(editor, range, reuseNumber) {
+      if (!editor || !range || range.collapsed || !range.toString().length) return false;
 
       const clozeNum = reuseNumber
         ? Math.max(1, state.clozeCounter - 1)
         : state.clozeCounter++;
       state.clozeOpen = null;
 
-      const wrappedHtml = `{{c${clozeNum}::${snap.html}}}`;
-      const openToken = document.createTextNode(`{{c${clozeNum}::`);
-      const closeToken = document.createTextNode("}}");
+      const openNode = document.createTextNode(`{{c${clozeNum}::`);
+      const closeNode = document.createTextNode("}}");
 
-      let wrapped = false;
+      // Prefer surroundContents when possible so existing nodes stay intact.
+      const working = range.cloneRange();
       try {
-        const range = snap.range;
-        if (range && editor.contains(range.commonAncestorContainer)) {
-          const frag = range.extractContents();
-          const wrapper = document.createDocumentFragment();
-          wrapper.append(openToken, frag, closeToken);
-          range.insertNode(wrapper);
-          const sel = window.getSelection();
-          const after = document.createRange();
-          after.setStartAfter(closeToken);
-          after.collapse(true);
-          sel?.removeAllRanges?.();
-          sel?.addRange?.(after);
-          wrapped = true;
-        }
+        const span = document.createElement("span");
+        span.dataset.clozeWrap = "1";
+        working.surroundContents(span);
+        span.before(openNode);
+        span.after(closeNode);
+        span.replaceWith(...span.childNodes);
       } catch (_) {
-        wrapped = false;
+        const frag = working.extractContents();
+        const container = document.createDocumentFragment();
+        container.append(openNode, frag, closeNode);
+        working.insertNode(container);
       }
 
-      if (!wrapped) {
-        editor.innerHTML = snap.htmlBefore.replace(snap.html, wrappedHtml);
-      }
+      const sel = window.getSelection();
+      const caret = document.createRange();
+      caret.setStartAfter(closeNode);
+      caret.collapse(true);
+      sel?.removeAllRanges?.();
+      sel?.addRange?.(caret);
 
-      syncRowFromEditor(editor);
-      armedGuard = {
-        editor,
-        wrappedHtml,
-        expectedHtml: editor.innerHTML,
-        expiresAt: Date.now() + 800
-      };
+      lastRange = null;
+      syncRow(editor);
       return true;
     }
 
-    function onShortcutKeydown(e) {
+    function handleShortcut(e) {
       if (!isClozeShortcut(e)) return;
 
       const sel = window.getSelection();
@@ -319,61 +299,41 @@
         ? (findEditorFromNode(liveRange.commonAncestorContainer) || findEditorFromNode(sel.anchorNode))
         : null;
 
-      let snap = null;
-      if (liveEditor && liveRange && !liveRange.collapsed && liveRange.toString().length) {
-        const temp = document.createElement("div");
-        temp.appendChild(liveRange.cloneContents());
-        snap = {
-          editor: liveEditor,
-          rowId: liveEditor.dataset.row,
-          fieldIdx: Number(liveEditor.dataset.field),
-          htmlBefore: liveEditor.innerHTML,
-          text: liveRange.toString(),
-          html: temp.innerHTML,
-          range: liveRange.cloneRange(),
-          at: Date.now()
-        };
-      } else if (lastSnapshot && Date.now() - lastSnapshot.at < 15000) {
-        snap = lastSnapshot;
-      }
+      const editor = liveEditor || lastEditor || findEditorFromNode(document.activeElement);
+      const range = (liveEditor && liveRange && !liveRange.collapsed && liveRange.toString().length)
+        ? liveRange
+        : (lastRange && !lastRange.collapsed && lastEditor === editor ? lastRange : null);
 
-      if (!snap) return;
+      if (!editor || !range) return;
 
       e.preventDefault();
       e.stopPropagation();
       if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
 
-      applyClozeWrap(snap, Boolean(e.altKey));
-      lastSnapshot = null;
+      guardEditor = editor;
+      guardUntil = Date.now() + 300;
+      wrapRange(editor, range, Boolean(e.altKey));
     }
 
-    window.addEventListener("keydown", onShortcutKeydown, true);
-    document.addEventListener("keydown", onShortcutKeydown, true);
+    window.addEventListener("keydown", handleShortcut, true);
+    document.addEventListener("keydown", handleShortcut, true);
 
     rowsHost.addEventListener(
       "beforeinput",
       (e) => {
-        if (!armedGuard || Date.now() > armedGuard.expiresAt) return;
-        if (e.target && armedGuard.editor.contains(e.target)) {
+        if (!guardEditor || Date.now() > guardUntil) return;
+        if (e.inputType && e.inputType.startsWith("delete")) {
           e.preventDefault();
         }
       },
       true
     );
 
-    rowsHost.addEventListener(
-      "input",
-      (e) => {
-        if (!armedGuard || Date.now() > armedGuard.expiresAt) return;
-        const editor = findEditorFromNode(e.target);
-        if (!editor || editor !== armedGuard.editor) return;
-        if (editor.innerHTML !== armedGuard.expectedHtml && !editor.innerHTML.includes("}}")) {
-          editor.innerHTML = armedGuard.expectedHtml;
-          syncRowFromEditor(editor);
-        }
-      },
-      true
-    );
+    window.__ankiClozeWrapSelection = (reuseNumber = false) => {
+      const editor = lastEditor || findEditorFromNode(document.activeElement);
+      if (!editor || !lastRange) return false;
+      return wrapRange(editor, lastRange, Boolean(reuseNumber));
+    };
   })();
   // === END CLOZE WRAP FEATURE (CONTAINED) ===
 })();
