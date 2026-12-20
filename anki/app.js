@@ -208,10 +208,8 @@
     if (!rowsHost || rowsHost.getAttribute(CLOZE_ATTR)) return;
     rowsHost.setAttribute(CLOZE_ATTR, "true");
 
-    let lastRange = null;
-    let lastEditor = null;
-    let guardUntil = 0;
-    let guardEditor = null;
+    let cached = null;
+    let pendingWrap = null;
 
     function isClozeShortcut(e) {
       const mod = e.ctrlKey || e.metaKey;
@@ -219,27 +217,40 @@
       return mod && e.shiftKey && isC;
     }
 
-    function findEditorFromNode(node) {
+    function findEditor(node) {
       if (!node) return null;
       const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
       const editor = el?.closest?.(".editable");
       return editor && rowsHost.contains(editor) ? editor : null;
     }
 
-    function recordRange() {
+    function snapshotSelection() {
       const sel = window.getSelection();
       if (!sel || sel.rangeCount === 0) return;
       const range = sel.getRangeAt(0);
-      if (range.collapsed || !range.toString().length) return;
-      const editor = findEditorFromNode(range.commonAncestorContainer) || findEditorFromNode(sel.anchorNode);
+      if (range.collapsed) return;
+      const editor = findEditor(range.commonAncestorContainer) || findEditor(sel.anchorNode);
       if (!editor) return;
-      lastRange = range.cloneRange();
-      lastEditor = editor;
+      const text = range.toString();
+      if (!text.length) return;
+      const box = document.createElement("div");
+      box.appendChild(range.cloneContents());
+      cached = {
+        editor,
+        rowId: editor.dataset.row,
+        fieldIdx: Number(editor.dataset.field),
+        text,
+        html: box.innerHTML,
+        beforeHtml: editor.innerHTML,
+        beforeText: editor.textContent,
+        range: range.cloneRange(),
+        at: Date.now()
+      };
     }
 
-    document.addEventListener("selectionchange", recordRange, true);
-    rowsHost.addEventListener("mouseup", recordRange, true);
-    rowsHost.addEventListener("keyup", recordRange, true);
+    document.addEventListener("selectionchange", snapshotSelection, true);
+    rowsHost.addEventListener("mouseup", snapshotSelection, true);
+    rowsHost.addEventListener("keyup", snapshotSelection, true);
 
     function syncRow(editor) {
       const rowId = editor?.dataset?.row;
@@ -251,89 +262,117 @@
       scheduleSave();
     }
 
-    function wrapRange(editor, range, reuseNumber) {
-      if (!editor || !range || range.collapsed || !range.toString().length) return false;
+    function wrapNow(snap, reuseNumber) {
+      const editor = snap.editor?.isConnected
+        ? snap.editor
+        : rowsHost.querySelector(`.editable[data-row="${snap.rowId}"][data-field="${snap.fieldIdx}"]`);
+      if (!editor) return false;
 
       const clozeNum = reuseNumber
         ? Math.max(1, state.clozeCounter - 1)
         : state.clozeCounter++;
       state.clozeOpen = null;
 
+      const wrappedHtml = `{{c${clozeNum}::${snap.html}}}`;
       const openNode = document.createTextNode(`{{c${clozeNum}::`);
       const closeNode = document.createTextNode("}}");
 
-      // Prefer surroundContents when possible so existing nodes stay intact.
-      const working = range.cloneRange();
+      let didDomWrap = false;
       try {
-        const span = document.createElement("span");
-        span.dataset.clozeWrap = "1";
-        working.surroundContents(span);
-        span.before(openNode);
-        span.after(closeNode);
-        span.replaceWith(...span.childNodes);
+        const range = snap.range;
+        if (range && editor.contains(range.commonAncestorContainer)) {
+          const frag = range.extractContents();
+          const df = document.createDocumentFragment();
+          df.append(openNode, frag, closeNode);
+          range.insertNode(df);
+
+          const sel = window.getSelection();
+          const caret = document.createRange();
+          caret.setStartAfter(closeNode);
+          caret.collapse(true);
+          sel?.removeAllRanges?.();
+          sel?.addRange?.(caret);
+          didDomWrap = true;
+        }
       } catch (_) {
-        const frag = working.extractContents();
-        const container = document.createDocumentFragment();
-        container.append(openNode, frag, closeNode);
-        working.insertNode(container);
+        didDomWrap = false;
       }
 
-      const sel = window.getSelection();
-      const caret = document.createRange();
-      caret.setStartAfter(closeNode);
-      caret.collapse(true);
-      sel?.removeAllRanges?.();
-      sel?.addRange?.(caret);
+      if (!didDomWrap || !editor.textContent.includes(snap.text)) {
+        const replaced = snap.beforeHtml.replace(snap.html, wrappedHtml);
+        editor.innerHTML = replaced !== snap.beforeHtml
+          ? replaced
+          : `${snap.beforeHtml}{{c${clozeNum}::${escapeHtml(snap.text)}}}`;
+      }
 
-      lastRange = null;
       syncRow(editor);
+      pendingWrap = {
+        editor,
+        snap,
+        clozeNum,
+        wrappedHtml,
+        expiresAt: Date.now() + 600
+      };
       return true;
     }
 
-    function handleShortcut(e) {
+    function onKeydown(e) {
       if (!isClozeShortcut(e)) return;
 
       const sel = window.getSelection();
-      const liveRange = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
-      const liveEditor = liveRange && !liveRange.collapsed
-        ? (findEditorFromNode(liveRange.commonAncestorContainer) || findEditorFromNode(sel.anchorNode))
+      const range = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+      const editor = range && !range.collapsed
+        ? (findEditor(range.commonAncestorContainer) || findEditor(sel.anchorNode))
         : null;
 
-      const editor = liveEditor || lastEditor || findEditorFromNode(document.activeElement);
-      const range = (liveEditor && liveRange && !liveRange.collapsed && liveRange.toString().length)
-        ? liveRange
-        : (lastRange && !lastRange.collapsed && lastEditor === editor ? lastRange : null);
+      let snap = null;
+      if (editor && range && !range.collapsed && range.toString().length) {
+        const box = document.createElement("div");
+        box.appendChild(range.cloneContents());
+        snap = {
+          editor,
+          rowId: editor.dataset.row,
+          fieldIdx: Number(editor.dataset.field),
+          text: range.toString(),
+          html: box.innerHTML,
+          beforeHtml: editor.innerHTML,
+          beforeText: editor.textContent,
+          range: range.cloneRange(),
+          at: Date.now()
+        };
+      } else if (cached && Date.now() - cached.at < 20000) {
+        snap = cached;
+      }
 
-      if (!editor || !range) return;
+      if (!snap) return;
 
       e.preventDefault();
       e.stopPropagation();
       if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
 
-      guardEditor = editor;
-      guardUntil = Date.now() + 300;
-      wrapRange(editor, range, Boolean(e.altKey));
+      wrapNow(snap, Boolean(e.altKey));
+      cached = null;
     }
 
-    window.addEventListener("keydown", handleShortcut, true);
-    document.addEventListener("keydown", handleShortcut, true);
+    window.addEventListener("keydown", onKeydown, true);
+    document.addEventListener("keydown", onKeydown, true);
 
     rowsHost.addEventListener(
-      "beforeinput",
+      "input",
       (e) => {
-        if (!guardEditor || Date.now() > guardUntil) return;
-        if (e.inputType && e.inputType.startsWith("delete")) {
-          e.preventDefault();
+        if (!pendingWrap || Date.now() > pendingWrap.expiresAt) return;
+        const editor = findEditor(e.target);
+        if (!editor || editor !== pendingWrap.editor) return;
+        // If an external shortcut/extension wiped the wrapped selection right after keydown, restore it.
+        if (!editor.textContent.includes(pendingWrap.snap.text)) {
+          const { snap, clozeNum } = pendingWrap;
+          const restored = snap.beforeHtml.replace(snap.html, `{{c${clozeNum}::${snap.html}}}`);
+          editor.innerHTML = restored !== snap.beforeHtml ? restored : snap.beforeHtml;
+          syncRow(editor);
         }
       },
       true
     );
-
-    window.__ankiClozeWrapSelection = (reuseNumber = false) => {
-      const editor = lastEditor || findEditorFromNode(document.activeElement);
-      if (!editor || !lastRange) return false;
-      return wrapRange(editor, lastRange, Boolean(reuseNumber));
-    };
   })();
   // === END CLOZE WRAP FEATURE (CONTAINED) ===
 })();
