@@ -4,7 +4,7 @@
   const state = { rows: [], selectedTag: null, editingId: null, clozeCounter: 1, clozeOpen: null, dirty: false };
   let saveTimer, toastTimer;
 
-  const escapeHtml = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const escapeHtml = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&','<':'<','>':'>','"':'"',"'":'''}[c]));
   const cleanText = (s) => (s || "").trim();
   function notify(message) {
     const el = $("toast"); el.textContent = message; el.classList.add("show");
@@ -50,19 +50,44 @@
       editors[editors.length-3]?.focus();
     }
   }
-  // Infinite-feeling entry: reaching the bottom of the page adds one more
-  // blank card row. The threshold is smaller than a row's usual height so
-  // adding a row does not immediately trigger another one.
+  // Infinite-feeling entry: reaching the bottom adds one blank row, and
+  // wheel/touch downward gestures also trigger it when the page cannot scroll.
   let lastAutoAddAt = 0;
-  function maybeAppendRowOnScroll() {
-    const distance = document.documentElement.scrollHeight - (window.scrollY + window.innerHeight);
-    if (distance > 72 || state.rows.length === 0) return;
+  let lastTouchY = null;
+  function tryAppendRowOnScrollIntent(forceOnNonScrollable = false) {
+    if (state.rows.length === 0) return;
+    const doc = document.documentElement;
+    const isScrollable = doc.scrollHeight > window.innerHeight + 1;
+    const distance = doc.scrollHeight - (window.scrollY + window.innerHeight);
+    if (isScrollable && distance > 72) return;
+    if (!isScrollable && !forceOnNonScrollable) return;
+
     const now = Date.now();
-    if (now - lastAutoAddAt < 250) return;
+    if (now - lastAutoAddAt < 400) return;
+    // Prevent stacking multiple completely empty rows on a short page.
+    const lastRow = state.rows[state.rows.length - 1];
+    if (!isScrollable && lastRow && lastRow.fields.every(v => !cleanText(v.replace(/<[^>]*>/g, "")))) return;
+
     lastAutoAddAt = now;
     addRow(false);
   }
-  window.addEventListener("scroll", maybeAppendRowOnScroll, {passive:true});
+  function handleWheel(e) {
+    if (e.deltaY > 0) tryAppendRowOnScrollIntent(true);
+  }
+  function handleTouchStart(e) {
+    lastTouchY = e.touches?.[0]?.clientY ?? null;
+  }
+  function handleTouchMove(e) {
+    const y = e.touches?.[0]?.clientY;
+    if (lastTouchY !== null && typeof y === "number" && lastTouchY - y > 12) {
+      tryAppendRowOnScrollIntent(true);
+    }
+    lastTouchY = y ?? null;
+  }
+  window.addEventListener("scroll", () => tryAppendRowOnScrollIntent(false), { passive: true });
+  window.addEventListener("wheel", handleWheel, { passive: true });
+  window.addEventListener("touchstart", handleTouchStart, { passive: true });
+  window.addEventListener("touchmove", handleTouchMove, { passive: true });
   function handlePaste(e) {
     const items = [...(e.clipboardData?.items || [])];
     const hasImage = items.some(item => item.type.startsWith("image/"));
