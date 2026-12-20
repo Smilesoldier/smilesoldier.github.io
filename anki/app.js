@@ -208,24 +208,38 @@
     if (!rowsHost || rowsHost.getAttribute(CLOZE_ATTR)) return;
     rowsHost.setAttribute(CLOZE_ATTR, "true");
 
-    let suppressNextReplacementAt = 0;
+    let lastRange = null;
+    let lastEditor = null;
+    let suppressInputUntil = 0;
 
     function isClozeShortcut(e) {
-      const hasModifier = e.ctrlKey || e.metaKey;
-      const isC = e.code === "KeyC" || (typeof e.key === "string" && e.key.toLowerCase() === "c");
-      return hasModifier && e.shiftKey && isC;
+      const mod = e.ctrlKey || e.metaKey;
+      const isC = e.code === "KeyC" || e.keyCode === 67 || (typeof e.key === "string" && e.key.toLowerCase() === "c");
+      return mod && e.shiftKey && isC;
     }
 
-    function getActiveEditable() {
-      const sel = window.getSelection();
-      const nodes = [sel?.anchorNode, sel?.focusNode, document.activeElement].filter(Boolean);
-      for (const node of nodes) {
-        const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
-        const editor = el?.closest?.(".editable");
-        if (editor && rowsHost.contains(editor)) return editor;
-      }
-      return null;
+    function findEditorFromNode(node) {
+      if (!node) return null;
+      const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+      const editor = el?.closest?.(".editable");
+      return editor && rowsHost.contains(editor) ? editor : null;
     }
+
+    function recordSelection() {
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0) return;
+      const range = sel.getRangeAt(0);
+      if (range.collapsed) return;
+      const editor = findEditorFromNode(range.commonAncestorContainer) || findEditorFromNode(sel.anchorNode);
+      if (!editor) return;
+      if (!range.toString().length) return;
+      lastRange = range.cloneRange();
+      lastEditor = editor;
+    }
+
+    document.addEventListener("selectionchange", recordSelection, true);
+    rowsHost.addEventListener("mouseup", recordSelection, true);
+    rowsHost.addEventListener("keyup", recordSelection, true);
 
     function syncRowFromEditor(editor) {
       const rowId = editor?.dataset?.row;
@@ -237,72 +251,70 @@
       scheduleSave();
     }
 
-    function wrapSelectionWithCloze(editor, reuseNumber) {
-      const sel = window.getSelection();
-      if (!sel || sel.rangeCount === 0) return false;
-
-      const range = sel.getRangeAt(0);
-      if (range.collapsed || !editor.contains(range.commonAncestorContainer)) return false;
-
+    function wrapRangeWithCloze(editor, range, reuseNumber) {
+      if (!editor || !range || range.collapsed) return false;
       const selectedText = range.toString();
       if (!selectedText.length) return false;
 
-      try {
-        const clozeNum = reuseNumber
-          ? Math.max(1, state.clozeCounter - 1)
-          : state.clozeCounter++;
-        state.clozeOpen = null;
+      const clozeNum = reuseNumber
+        ? Math.max(1, state.clozeCounter - 1)
+        : state.clozeCounter++;
+      state.clozeOpen = null;
 
-        const openToken = document.createTextNode(`{{c${clozeNum}::`);
-        const closeToken = document.createTextNode("}}");
+      const openToken = document.createTextNode(`{{c${clozeNum}::`);
+      const closeToken = document.createTextNode("}}");
 
-        const extracted = range.extractContents();
-        const wrapper = document.createDocumentFragment();
-        wrapper.append(openToken, extracted, closeToken);
+      const extracted = range.extractContents();
+      const wrapper = document.createDocumentFragment();
+      wrapper.append(openToken, extracted, closeToken);
 
-        range.deleteContents();
-        range.insertNode(wrapper);
+      range.deleteContents();
+      range.insertNode(wrapper);
 
-        const afterRange = document.createRange();
-        afterRange.setStartAfter(closeToken);
-        afterRange.collapse(true);
-        sel.removeAllRanges();
-        sel.addRange(afterRange);
+      const sel = window.getSelection();
+      const afterRange = document.createRange();
+      afterRange.setStartAfter(closeToken);
+      afterRange.collapse(true);
+      sel?.removeAllRanges?.();
+      sel?.addRange?.(afterRange);
 
-        syncRowFromEditor(editor);
-        return true;
-      } catch (err) {
-        console.warn("Cloze wrap fallback triggered:", err);
-        return false;
-      }
+      lastRange = null;
+      syncRowFromEditor(editor);
+      return true;
     }
 
-    window.addEventListener(
-      "keydown",
-      (e) => {
-        if (!isClozeShortcut(e)) return;
-        const editor = getActiveEditable();
-        if (!editor) return;
+    function onShortcutKeydown(e) {
+      if (!isClozeShortcut(e)) return;
 
-        const sel = window.getSelection();
-        const range = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
-        if (!range || range.collapsed || !range.toString().length) return;
+      const sel = window.getSelection();
+      const liveRange = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+      const liveEditor = liveRange && !liveRange.collapsed
+        ? (findEditorFromNode(liveRange.commonAncestorContainer) || findEditorFromNode(sel.anchorNode))
+        : null;
 
-        e.preventDefault();
-        e.stopPropagation();
-        if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+      const targetEditor = liveEditor || lastEditor || findEditorFromNode(document.activeElement);
+      const targetRange = (liveEditor && liveRange && !liveRange.collapsed && liveRange.toString().length)
+        ? liveRange
+        : (lastRange && !lastRange.collapsed && lastEditor === targetEditor ? lastRange : null);
 
-        suppressNextReplacementAt = Date.now() + 120;
-        wrapSelectionWithCloze(editor, Boolean(e.altKey));
-      },
-      true
-    );
+      if (!targetEditor || !targetRange) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+
+      suppressInputUntil = Date.now() + 250;
+      wrapRangeWithCloze(targetEditor, targetRange, Boolean(e.altKey));
+    }
+
+    window.addEventListener("keydown", onShortcutKeydown, true);
+    document.addEventListener("keydown", onShortcutKeydown, true);
 
     rowsHost.addEventListener(
       "beforeinput",
       (e) => {
-        if (Date.now() > suppressNextReplacementAt) return;
-        if (e.inputType === "insertReplacementText" || e.inputType === "insertText") {
+        if (Date.now() > suppressInputUntil) return;
+        if (e.inputType && e.inputType !== "insertCompositionText") {
           e.preventDefault();
         }
       },
