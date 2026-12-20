@@ -4,7 +4,7 @@
   const state = { rows: [], selectedTag: null, editingId: null, clozeCounter: 1, clozeOpen: null, dirty: false };
   let saveTimer, toastTimer;
 
-  const escapeHtml = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&','<':'<','>':'>','"':'"',"'":'''}[c]));
+  const escapeHtml = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const cleanText = (s) => (s || "").trim();
   function notify(message) {
     const el = $("toast"); el.textContent = message; el.classList.add("show");
