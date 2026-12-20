@@ -196,6 +196,23 @@
   if(latest){loadCard(latest);$("editorTitle").textContent="Continue editing";setStatus("Saved locally",true);}
 
 // === BEGIN RETYPE-CLOZE FEATURE (CONTAINED) ===
+
+  try {
+  const saved = loadLibrary();
+  renderTagTree(saved);
+  $("cardCount").textContent = `${saved.cards.length} saved`;
+  state.rows = [newRow()];
+  renderRows();
+  const latest = saved.cards[saved.cards.length - 1];
+  if (latest) {
+    loadCard(latest);
+    $("editorTitle").textContent = "Continue editing";
+    setStatus("Saved locally", true);
+  }
+} catch (err) {
+  console.error("Startup failed inside IIFE:", err);
+}
+  
 (() => {
   const host = $("rows");
   if (!host || host.dataset.retypeClozeBound) return;
