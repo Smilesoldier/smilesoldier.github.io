@@ -3,22 +3,25 @@
   const $ = (id) => document.getElementById(id);
   const state = { rows: [], selectedTag: null, editingId: null, clozeCounter: 1, clozeOpen: null, dirty: false };
   let saveTimer, toastTimer;
+  let activeEditor = null;
 
   const SLASH_COMMANDS = {
-    "/b": { cmd: "bold", label: "Bold" },
-    "/i": { cmd: "italic", label: "Italic" },
-    "/u": { cmd: "underline", label: "Underline" },
+    "/b": { cmd: "bold", tag: "strong", label: "Bold" },
+    "/i": { cmd: "italic", tag: "em", label: "Italic" },
+    "/u": { cmd: "underline", tag: "u", label: "Underline" },
   };
 
   const escapeHtml = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&','<':'<','>':'>','"':'"',"'":'''}[c]));
   const cleanText = (s) => (s || "").trim();
   function notify(message) {
-    const el = $("toast"); el.textContent = message; el.classList.add("show");
+    const el = $("toast"); if (!el) return;
+    el.textContent = message; el.classList.add("show");
     clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
   }
   function setStatus(message, saved=false) {
-    $("saveStatus").textContent = message;
-    $("saveStatus").style.color = saved ? "#39856a" : "#a07835";
+    const el = $("saveStatus"); if (!el) return;
+    el.textContent = message;
+    el.style.color = saved ? "#39856a" : "#a07835";
   }
   function getNames() { return [0,1,2].map(i => cleanText($("name"+i).value)); }
   function newRow(fields=["","",""]) { return { id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()+Math.random()), fields }; }
@@ -29,51 +32,96 @@
     el.innerHTML = value || ""; return el;
   }
 
-  function applySlashToggle(editor, row, fieldIndex, triggerChar = "") {
+  function findSlashMatchInEditor(editor) {
     const sel = window.getSelection();
-    if (!sel || !sel.rangeCount) return false;
+    if (!sel || !sel.rangeCount || !sel.isCollapsed) return null;
     const range = sel.getRangeAt(0);
-    if (!editor.contains(range.startContainer)) return false;
+    if (!editor.contains(range.startContainer)) return null;
 
-    if (!sel.isCollapsed) {
-      const selectedText = sel.toString().trim().toLowerCase();
-      if (SLASH_COMMANDS[selectedText]) {
-        const { cmd, label } = SLASH_COMMANDS[selectedText];
-        range.deleteContents();
-        document.execCommand(cmd, false, null);
-        row.fields[fieldIndex] = editor.innerHTML;
-        scheduleSave();
-        notify(`${label} toggled`);
-        return true;
+    // Walk backwards inside the editor to get text immediately before the caret.
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+    const textNodes = [];
+    let n;
+    while ((n = walker.nextNode())) textNodes.push(n);
+
+    const container = range.startContainer;
+    const offset = range.startOffset;
+    let combined = "";
+    const segments = [];
+
+    for (const node of textNodes) {
+      if (node === container) {
+        const part = node.textContent.slice(0, offset);
+        segments.push({ node, start: 0, end: offset, text: part });
+        combined += part;
+        break;
       }
-      return false;
+      segments.push({ node, start: 0, end: node.textContent.length, text: node.textContent });
+      combined += node.textContent;
     }
 
-    const node = range.startContainer;
-    if (node.nodeType !== Node.TEXT_NODE) return false;
-
-    const before = node.textContent.slice(0, range.startOffset);
-    const match = before.match(/(?:^|\s)(\/[biu])$/i);
-    if (!match) return false;
+    // Matches "/b", "/i", or "/u" at start or after whitespace, optionally followed by a trailing space/newline.
+    const match = combined.match(/(?:^|[\s\u00a0])(\/[biu])([\s\u00a0\n]?)$/i);
+    if (!match) return null;
 
     const token = match[1].toLowerCase();
     const spec = SLASH_COMMANDS[token];
-    if (!spec) return false;
+    if (!spec) return null;
 
-    const startOffset = before.length - match[1].length;
-    const delRange = document.createRange();
-    delRange.setStart(node, startOffset);
-    delRange.setEnd(node, range.startOffset);
-    delRange.deleteContents();
+    const trailing = match[2] || "";
+    const matchStartInCombined = combined.length - match[0].length + (match[0].startsWith(match[1]) ? 0 : 1);
+    const matchEndInCombined = combined.length;
 
-    const caretRange = document.createRange();
-    caretRange.setStart(node, startOffset);
+    let cursor = 0;
+    const deleteRange = document.createRange();
+    let started = false;
+
+    for (const seg of segments) {
+      const segEnd = cursor + seg.text.length;
+      if (!started && matchStartInCombined >= cursor && matchStartInCombined <= segEnd) {
+        deleteRange.setStart(seg.node, Math.max(0, matchStartInCombined - cursor));
+        started = true;
+      }
+      if (started && matchEndInCombined >= cursor && matchEndInCombined <= segEnd) {
+        deleteRange.setEnd(seg.node, Math.max(0, matchEndInCombined - cursor));
+        break;
+      }
+      cursor = segEnd;
+    }
+
+    if (!started) return null;
+    return { sel, deleteRange, spec, trailing };
+  }
+
+  function applySlashToggle(editor, row, fieldIndex) {
+    const found = findSlashMatchInEditor(editor);
+    if (!found) return false;
+
+    const { sel, deleteRange, spec, trailing } = found;
+    deleteRange.deleteContents();
+
+    const caretRange = deleteRange.cloneRange();
     caretRange.collapse(true);
     sel.removeAllRanges();
     sel.addRange(caretRange);
 
+    const beforeHtml = editor.innerHTML;
     document.execCommand(spec.cmd, false, null);
-    if (triggerChar === " ") {
+
+    // Fallback if execCommand did not toggle formatting at a collapsed caret.
+    if (editor.innerHTML === beforeHtml) {
+      const el = document.createElement(spec.tag);
+      const zwsp = document.createTextNode("\u200b");
+      el.appendChild(zwsp);
+      caretRange.insertNode(el);
+      const after = document.createRange();
+      after.setStart(zwsp, 1);
+      after.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(after);
+    }
+
+    if (trailing === " " || trailing === "\u00a0") {
       document.execCommand("insertText", false, " ");
     }
 
@@ -93,17 +141,20 @@
         const wrap = document.createElement("div"); wrap.className = "field-wrap";
         const editor = makeEditor(html, `Card ${index+1} · ${getNames()[fieldIndex] || "Unnamed field"}`);
         editor.dataset.row = row.id; editor.dataset.field = fieldIndex;
+        editor.addEventListener("focus", () => { activeEditor = editor; });
         editor.addEventListener("input", (e) => {
-          if (e.inputType === "insertParagraph") {
-            applySlashToggle(editor, row, fieldIndex, "");
-          }
           row.fields[fieldIndex] = editor.innerHTML;
+          if (e.inputType === "insertText" && /[\s\u00a0]$/.test(editor.textContent || "")) {
+            applySlashToggle(editor, row, fieldIndex);
+          } else if (e.inputType === "insertParagraph" || e.inputType === "insertLineBreak") {
+            applySlashToggle(editor, row, fieldIndex);
+          }
           scheduleSave();
         });
         editor.addEventListener("paste", handlePaste);
         editor.addEventListener("keydown", (e) => {
-          if (e.key === " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
-            if (applySlashToggle(editor, row, fieldIndex, " ")) {
+          if ((e.key === " " || e.key === "Enter") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            if (applySlashToggle(editor, row, fieldIndex)) {
               e.preventDefault();
               return;
             }
@@ -155,7 +206,6 @@
     const text = e.clipboardData.getData("text/html") || e.clipboardData.getData("text/plain");
     if (text && !hasImage) document.execCommand("insertHTML", false, text);
   }
-  let activeEditor = null;
   document.addEventListener("focusin", e => { if (e.target.classList?.contains("editable")) activeEditor = e.target; });
   function insertNodeAtCursor(node) {
     const sel = window.getSelection();
@@ -168,48 +218,83 @@
     if (row) row.fields[Number(activeEditor.dataset.field)] = activeEditor.innerHTML;
     scheduleSave();
   }
-  function insertText(text) { if (!activeEditor) return; document.execCommand("insertText", false, text); updateActiveEditor(); }
+  function insertTextAtRange(sel, range, text) {
+    range.deleteContents();
+    const node = document.createTextNode(text);
+    range.insertNode(node);
+    const after = document.createRange();
+    after.setStartAfter(node);
+    after.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(after);
+  }
+  function insertText(text) {
+    const editor = activeEditor;
+    if (!editor) return;
+    editor.focus();
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount && editor.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+      insertTextAtRange(sel, sel.getRangeAt(0), text);
+    } else {
+      const node = document.createTextNode(text);
+      editor.appendChild(node);
+    }
+    updateActiveEditor();
+  }
 
-  function getSelectedTextInEditor(editor) {
+  function getSelectionInEditor(editor) {
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
     const range = sel.getRangeAt(0);
     if (!editor.contains(range.commonAncestorContainer)) return null;
-    const text = sel.toString();
-    return text.trim().length > 0 ? { sel, range, text } : null;
+    if (!sel.toString().length) return null;
+    return { sel, range };
   }
 
   function handleEditorKeys(e) {
-    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") {
-      e.preventDefault();
-      const editor = e.currentTarget;
-      const selection = getSelectedTextInEditor(editor);
+    const isClozeShortcut =
+      e.ctrlKey && !e.metaKey && e.shiftKey &&
+      (e.key?.toLowerCase() === "c" || e.code === "KeyC");
+    if (!isClozeShortcut) return;
+
+    e.preventDefault();
+    const editor = e.currentTarget;
+    activeEditor = editor;
+    const row = state.rows.find(r => r.id === editor.dataset.row);
+    const fieldIndex = Number(editor.dataset.field);
+    const selection = getSelectionInEditor(editor);
+
+    if (selection) {
+      // Highlighted text is preserved by extracting the DOM fragment and wrapping it.
       const number = e.altKey ? Math.max(1, state.clozeCounter - 1) : state.clozeCounter++;
+      const { sel, range } = selection;
+      const fragment = range.extractContents();
+      const openNode = document.createTextNode(`{{c${number}::`);
+      const closeNode = document.createTextNode("}}");
+      range.insertNode(closeNode);
+      range.insertNode(fragment);
+      range.insertNode(openNode);
 
-      if (selection) {
-        // Words are selected: enclose the full selection in a cloze.
-        const wrapped = `{{c${number}::${selection.text}}}`;
-        selection.range.deleteContents();
-        const textNode = document.createTextNode(wrapped);
-        selection.range.insertNode(textNode);
-        selection.range.setStartAfter(textNode);
-        selection.range.collapse(true);
-        selection.sel.removeAllRanges();
-        selection.sel.addRange(selection.range);
-        state.clozeOpen = null;
-        updateActiveEditor();
-        return;
-      }
+      const after = document.createRange();
+      after.setStartAfter(closeNode);
+      after.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(after);
 
-      // No words selected: close if already open, otherwise open a new cloze.
-      if (state.clozeOpen !== null) {
-        if (!e.altKey) state.clozeCounter = Math.max(1, state.clozeCounter - 1);
-        insertText("}}");
-        state.clozeOpen = null;
-      } else {
-        insertText(`{{c${number}::`);
-        state.clozeOpen = number;
-      }
+      state.clozeOpen = null;
+      if (row) row.fields[fieldIndex] = editor.innerHTML;
+      scheduleSave();
+      return;
+    }
+
+    // No highlighted text: close if a cloze is currently open; otherwise open a new one.
+    if (state.clozeOpen !== null) {
+      insertText("}}");
+      state.clozeOpen = null;
+    } else {
+      const number = e.altKey ? Math.max(1, state.clozeCounter - 1) : state.clozeCounter++;
+      insertText(`{{c${number}::`);
+      state.clozeOpen = number;
     }
   }
 
