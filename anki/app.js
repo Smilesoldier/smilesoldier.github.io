@@ -32,17 +32,6 @@
     return { id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random()), fields };
   }
 
-  function sanitizeRows(rows) {
-    if (!Array.isArray(rows) || !rows.length) return [newRow()];
-    const cleaned = rows
-      .filter((r) => r && typeof r === "object")
-      .map((r) => ({
-        id: r.id || (crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random())),
-        fields: [0, 1, 2].map((i) => (typeof r.fields?.[i] === "string" ? r.fields[i] : ""))
-      }));
-    return cleaned.length ? cleaned : [newRow()];
-  }
-
   function makeEditor(value = "", placeholder = "Type, paste, or drop content…") {
     const el = document.createElement("div");
     el.className = "editable";
@@ -58,18 +47,14 @@
   function renderRows() {
     const host = $("rows");
     if (!host) return;
-    state.rows = sanitizeRows(state.rows);
     host.innerHTML = "";
-
     if (!state.rows.length) {
       host.innerHTML = '<div class="empty-state">No cards in this batch. Add a row to begin.</div>';
     }
-
     state.rows.forEach((row, index) => {
       const line = document.createElement("div");
       line.className = "card-row";
       line.dataset.id = row.id;
-
       row.fields.forEach((html, fieldIndex) => {
         const wrap = document.createElement("div");
         wrap.className = "field-wrap";
@@ -85,7 +70,6 @@
         wrap.appendChild(editor);
         line.appendChild(wrap);
       });
-
       const del = document.createElement("button");
       del.className = "row-delete";
       del.type = "button";
@@ -94,14 +78,12 @@
       del.textContent = "×";
       del.addEventListener("click", () => {
         state.rows = state.rows.filter((r) => r.id !== row.id);
-        if (!state.rows.length) state.rows = [newRow()];
         renderRows();
         scheduleSave();
       });
       line.appendChild(del);
       host.appendChild(line);
     });
-
     if ($("rowCount")) {
       $("rowCount").textContent = `${state.rows.length} card${state.rows.length === 1 ? "" : "s"} in batch`;
     }
@@ -115,7 +97,7 @@
     state.rows.push(newRow());
     renderRows();
     scheduleSave();
-    if (focus === true) {
+    if (focus) {
       const editors = $("rows")?.querySelectorAll(".editable") || [];
       editors[editors.length - 3]?.focus();
     }
@@ -152,6 +134,8 @@
         reader.readAsDataURL(file);
       }
     }
+    const text = e.clipboardData.getData("text/html") || e.clipboardData.getData("text/plain");
+    if (text && !hasImage) document.execCommand("insertHTML", false, text);
   }
 
   let activeEditor = null;
@@ -187,49 +171,21 @@
     updateActiveEditor();
   }
 
-  function focusFirstFieldOfRow(rowId) {
-    const host = $("rows");
-    const target =
-      host?.querySelector(`.card-row[data-id="${rowId}"] .editable[data-field="0"]`) ||
-      host?.querySelector(`.editable[data-field="0"]`);
-    if (!target) return false;
-    target.focus();
-    activeEditor = target;
-
-    const sel = window.getSelection();
-    const range = document.createRange();
-    range.selectNodeContents(target);
-    range.collapse(false);
-    sel?.removeAllRanges?.();
-    sel?.addRange?.(range);
-    return true;
-  }
-
   function handleEditorKeys(e) {
+    // 3. Ctrl+Enter (or Cmd+Enter) -> move to field 0 of next row (create if at end)
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key === "Enter") {
       e.preventDefault();
       e.stopPropagation();
-
       const editor = e.currentTarget;
-      const currentRowId = editor?.dataset?.row;
-      const idx = state.rows.findIndex((r) => r.id === currentRowId);
+      const idx = state.rows.findIndex((r) => r.id === editor.dataset.row);
       if (idx === -1) return;
-
-      const fieldIdx = Number(editor.dataset.field);
-      if (!Number.isNaN(fieldIdx)) {
-        state.rows[idx].fields[fieldIdx] = editor.innerHTML;
-        scheduleSave();
-      }
-
-      let nextRow = state.rows[idx + 1];
-      if (!nextRow) {
-        nextRow = newRow();
-        state.rows.push(nextRow);
-        renderRows();
-        scheduleSave();
-      }
-
-      focusFirstFieldOfRow(nextRow.id);
+      state.rows[idx].fields[Number(editor.dataset.field)] = editor.innerHTML;
+      const nextRow = state.rows[idx + 1] || newRow();
+      if (!state.rows[idx + 1]) state.rows.push(nextRow);
+      renderRows();
+      scheduleSave();
+      const target = $("rows")?.querySelector(`.card-row[data-id="${nextRow.id}"] .editable[data-field="0"]`);
+      target?.focus();
       return;
     }
 
@@ -333,4 +289,44 @@
         .join("");
     host.innerHTML = Object.keys(root).length ? build(root) : '<div class="empty-state">Tags you save will appear here.</div>';
     host.querySelectorAll("[data-tag]").forEach((el) => el.addEventListener("click", () => showTag(el.dataset.tag)));
-    if ($("cardCount")) $("cardCount").textContent =
+    if ($("cardCount")) $("cardCount").textContent = `${data.cards.length} saved`;
+  }
+
+  function countChildren(nodes) {
+    return Object.values(nodes).reduce((n, node) => n + node._cards.length + countChildren(node._children), 0);
+  }
+
+  function showTag(path) {
+    state.selectedTag = path;
+    const data = loadLibrary();
+    const matches = data.cards.filter((c) => parseTags(c.tags || "").some((t) => t === path || t.startsWith(path + "::")));
+    renderTagTree(data);
+    if ($("editorTitle")) $("editorTitle").textContent = path;
+    if (!matches.length) {
+      notify("No saved cards under this tag.");
+      return;
+    }
+    const card = matches[matches.length - 1];
+    loadCard(card);
+    notify(`${matches.length} card${matches.length === 1 ? "" : "s"} found · loaded most recent`);
+  }
+
+  function loadCard(card) {
+    state.editingId = card.id;
+    // 2. Guard against empty or non-array rows
+    state.rows = Array.isArray(card.rows) && card.rows.length ? card.rows : [newRow()];
+    [0, 1, 2].forEach((i) => {
+      const el = $("name" + i);
+      if (el) el.value = card.fields?.[i] ?? ["Front", "Back", "Extra"][i];
+    });
+    if ($("tagInput")) $("tagInput").value = card.tags || "";
+    if ($("editorTitle")) $("editorTitle").textContent = "Saved card batch";
+    renderRows();
+  }
+
+  function startNew() {
+    if (state.dirty) saveAll();
+    state.editingId = null;
+    state.rows = [newRow()];
+    state.clozeCounter = 1;
+    state.clozeOpen = null;
