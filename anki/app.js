@@ -43,7 +43,26 @@
     $("rowCount").textContent = `${state.rows.length} card${state.rows.length===1?"":"s"} in batch`;
     $("columnHeadings").innerHTML = getNames().map(n => `<div>${escapeHtml(n || "Unnamed field")}</div>`).join("") + "<div></div>";
   }
-  function addRow() { state.rows.push(newRow()); renderRows(); scheduleSave(); const editors = $("rows").querySelectorAll(".editable"); editors[editors.length-3]?.focus(); }
+  function addRow(focus=true) {
+    state.rows.push(newRow()); renderRows(); scheduleSave();
+    if (focus) {
+      const editors = $("rows").querySelectorAll(".editable");
+      editors[editors.length-3]?.focus();
+    }
+  }
+  // Infinite-feeling entry: reaching the bottom of the page adds one more
+  // blank card row. The threshold is smaller than a row's usual height so
+  // adding a row does not immediately trigger another one.
+  let lastAutoAddAt = 0;
+  function maybeAppendRowOnScroll() {
+    const distance = document.documentElement.scrollHeight - (window.scrollY + window.innerHeight);
+    if (distance > 72 || state.rows.length === 0) return;
+    const now = Date.now();
+    if (now - lastAutoAddAt < 250) return;
+    lastAutoAddAt = now;
+    addRow(false);
+  }
+  window.addEventListener("scroll", maybeAppendRowOnScroll, {passive:true});
   function handlePaste(e) {
     const items = [...(e.clipboardData?.items || [])];
     const hasImage = items.some(item => item.type.startsWith("image/"));
@@ -80,12 +99,15 @@
   function handleEditorKeys(e) {
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") {
       e.preventDefault();
-      if (e.altKey) {
-        const number = state.clozeOpen ?? Math.max(1, state.clozeCounter-1);
+      if (state.clozeOpen !== null) {
+        // Both cloze shortcuts close an open cloze when pressed again.
+        insertText("}}"); state.clozeOpen = null;
+      } else if (e.altKey) {
+        // Reuse the most recently allocated number; repeated use toggles
+        // between opening and closing the same-number cloze.
+        const number = Math.max(1, state.clozeCounter - 1);
         insertText(`{{c${number}::`);
         state.clozeOpen = number;
-      } else if (state.clozeOpen !== null) {
-        insertText("}}"); state.clozeOpen = null;
       } else {
         const number = state.clozeCounter++;
         insertText(`{{c${number}::`); state.clozeOpen = number;
