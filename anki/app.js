@@ -4,7 +4,7 @@
   const state = { rows: [], selectedTag: null, editingId: null, clozeCounter: 1, clozeOpen: null, dirty: false };
   let saveTimer, toastTimer;
 
-  const escapeHtml = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const escapeHtml = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&','<':'<','>':'>','"':'"',"'":'''}[c]));
   const cleanText = (s) => (s || "").trim();
   function notify(message) {
     const el = $("toast"); el.textContent = message; el.classList.add("show");
@@ -200,4 +200,91 @@
   // Restore the latest working batch, if one exists.
   const latest=saved.cards[saved.cards.length-1];
   if(latest){loadCard(latest);$("editorTitle").textContent="Continue editing";setStatus("Saved locally",true);}
+
+  // === BEGIN CLOZE WRAP FEATURE (CONTAINED) ===
+  (() => {
+    const CLOZE_ATTR = "data-cloze-bound";
+    const rowsHost = $("rows");
+    if (!rowsHost || rowsHost.getAttribute(CLOZE_ATTR)) return;
+    rowsHost.setAttribute(CLOZE_ATTR, "true");
+
+    function getActiveEditable() {
+      const sel = window.getSelection();
+      const anchorEl = sel && sel.anchorNode
+        ? (sel.anchorNode.nodeType === Node.ELEMENT_NODE ? sel.anchorNode : sel.anchorNode.parentElement)
+        : null;
+      const target = anchorEl?.closest?.(".editable") || document.activeElement?.closest?.(".editable");
+      return rowsHost.contains(target) ? target : null;
+    }
+
+    function syncRowFromEditor(editor) {
+      const rowId = editor?.dataset?.row;
+      const fieldIdx = Number(editor?.dataset?.field);
+      if (!rowId || Number.isNaN(fieldIdx)) return;
+      const row = state.rows.find((r) => r.id === rowId);
+      if (!row || !Array.isArray(row.fields)) return;
+      row.fields[fieldIdx] = editor.innerHTML;
+      scheduleSave();
+    }
+
+    function wrapSelectionWithCloze(editor, reuseNumber) {
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return false;
+
+      const range = sel.getRangeAt(0);
+      if (!editor.contains(range.commonAncestorContainer)) return false;
+
+      const selectedText = sel.toString();
+      if (!selectedText.trim()) return false;
+
+      // Match Anki's behavior: Alt+Ctrl+Shift+C reuses the last cloze number; Ctrl+Shift+C increments.
+      let clozeNum;
+      if (reuseNumber) {
+        clozeNum = Math.max(1, state.clozeCounter - 1);
+      } else {
+        clozeNum = state.clozeCounter++;
+      }
+      state.clozeOpen = null;
+
+      const openToken = document.createTextNode(`{{c${clozeNum}::`);
+      const closeToken = document.createTextNode("}}");
+
+      // Extract rather than surroundContents so selections spanning formatting tags don't throw.
+      const fragment = range.extractContents();
+      const wrapper = document.createDocumentFragment();
+      wrapper.append(openToken, fragment, closeToken);
+
+      range.deleteContents();
+      range.insertNode(wrapper);
+
+      // Move caret right after "}}" so typing continues naturally.
+      const afterRange = document.createRange();
+      afterRange.setStartAfter(closeToken);
+      afterRange.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(afterRange);
+
+      syncRowFromEditor(editor);
+      return true;
+    }
+
+    document.addEventListener(
+      "keydown",
+      (e) => {
+        if (!(e.ctrlKey || e.metaKey) || !e.shiftKey || e.key.toLowerCase() !== "c") return;
+        const editor = getActiveEditable();
+        if (!editor) return;
+
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed || !sel.toString().trim()) return;
+
+        // Stop the existing handleEditorKeys/browser handler only when wrapping selected text.
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        wrapSelectionWithCloze(editor, Boolean(e.altKey));
+      },
+      true
+    );
+  })();
+  // === END CLOZE WRAP FEATURE (CONTAINED) ===
 })();
