@@ -18,8 +18,30 @@
     return "#";
   }
 
+  function domToPlainMarkdown(container) {
+    const clone = container.cloneNode(true);
+    // Preserve inline <img> tags as data/src placeholders via a token map if needed
+    clone.querySelectorAll("br").forEach((br) => br.replaceWith("\n"));
+    clone.querySelectorAll("p, div, h1, h2, h3, h4, h5, h6, blockquote, pre, li").forEach((el, idx) => {
+      if (el.tagName === "LI") {
+        const prefix = el.parentElement?.tagName === "OL" ? "1. " : "- ";
+        el.prepend(prefix);
+        el.append("\n");
+      } else if (idx > 0) {
+        el.prepend("\n");
+      }
+    });
+    clone.querySelectorAll("strong, b").forEach((el) => el.replaceWith(`**${el.textContent}**`));
+    clone.querySelectorAll("em, i").forEach((el) => el.replaceWith(`*${el.textContent}*`));
+    clone.querySelectorAll("del, s").forEach((el) => el.replaceWith(`~~${el.textContent}~~`));
+    clone.querySelectorAll("code").forEach((el) => {
+      if (el.parentElement?.tagName !== "PRE") el.replaceWith(`\`${el.textContent}\``);
+    });
+    return (clone.textContent || "").replace(/\u00a0/g, " ");
+  }
+
   function markdownToHtml(input) {
-    const raw = String(input || "").replace(/\r\n?/g, "\n");
+    const raw = String(input || "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
     if (!raw.trim()) return "";
 
     // Protect Anki cloze tokens like {{c1::answer}} or {{c1::answer::hint}}
@@ -48,9 +70,9 @@
 
       out = escapeHtml(out);
       out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => `<a href="${escapeHtml(sanitizeUrl(href))}" target="_blank" rel="noopener noreferrer">${label}</a>`);
-      out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-      out = out.replace(/__([^_]+)__/g, "<strong>$1</strong>");
-      out = out.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+      out = out.replace(/\*\*([\s\S]+?)\*\*/g, "<strong>$1</strong>");
+      out = out.replace(/__([\s\S]+?)__/g, "<strong>$1</strong>");
+      out = out.replace(/~~([\s\S]+?)~~/g, "<del>$1</del>");
       out = out.replace(/(^|[^\*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
       out = out.replace(/(^|[^_])_([^_\n]+)_(?!_)/g, "$1<em>$2</em>");
 
@@ -136,36 +158,13 @@
     return html;
   }
 
-  function editorToMarkdownText(editor) {
-    const clone = editor.cloneNode(true);
-    clone.querySelectorAll("br").forEach((br) => br.replaceWith("\n"));
-    clone.querySelectorAll("p, div, h1, h2, h3, h4, h5, h6, blockquote, pre, li").forEach((el, idx) => {
-      if (el.tagName === "LI") {
-        const prefix = el.parentElement?.tagName === "OL" ? "1. " : "- ";
-        el.prepend(prefix);
-        el.append("\n");
-      } else if (idx > 0) {
-        el.prepend("\n");
-      }
-    });
-    clone.querySelectorAll("strong, b").forEach((el) => el.replaceWith(`**${el.textContent}**`));
-    clone.querySelectorAll("em, i").forEach((el) => el.replaceWith(`*${el.textContent}*`));
-    clone.querySelectorAll("del, s").forEach((el) => el.replaceWith(`~~${el.textContent}~~`));
-    clone.querySelectorAll("code").forEach((el) => {
-      if (el.parentElement?.tagName !== "PRE") el.replaceWith(`\`${el.textContent}\``);
-    });
-    return clone.textContent || "";
-  }
-
-  function convertEditorMarkdownIfNeeded(editor, row, fieldIndex) {
-    // Only convert when there are no rendered formatting tags yet, so we don't double-parse
-    const hasRichTags = /<(strong|b|em|i|del|s|code|pre|ul|ol|li|blockquote|h[1-6]|a|img)\b/i.test(editor.innerHTML);
-    if (hasRichTags) return;
-
-    const rawText = editor.innerText || editor.textContent || "";
-    if (!hasMarkdownSyntax(rawText)) return;
-
-    const converted = markdownToHtml(rawText);
+  function renderMarkdownIntoEditor(editor, row, fieldIndex, force = false) {
+    const plain = domToPlainMarkdown(editor);
+    if (!force && !hasMarkdownSyntax(plain)) return;
+    // Preserve any embedded <img> tags
+    const imgs = [...editor.querySelectorAll("img")].map((img) => img.outerHTML);
+    let converted = markdownToHtml(plain);
+    if (imgs.length) converted += imgs.join("");
     if (converted && converted !== editor.innerHTML) {
       editor.innerHTML = converted;
       row.fields[fieldIndex] = converted;
@@ -200,10 +199,25 @@
         editor.dataset.row = row.id; editor.dataset.field = fieldIndex;
         editor.addEventListener("input", () => { row.fields[fieldIndex] = editor.innerHTML; scheduleSave(); });
         editor.addEventListener("focusout", () => {
-          if (state.clozeOpen === null) convertEditorMarkdownIfNeeded(editor, row, fieldIndex);
+          if (state.clozeOpen === null) renderMarkdownIntoEditor(editor, row, fieldIndex, false);
         });
         editor.addEventListener("paste", handlePaste);
-        editor.addEventListener("keydown", handleEditorKeys);
+        editor.addEventListener("keydown", (e) => {
+          if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "m") {
+            e.preventDefault();
+            const isRendered = /<(strong|em|del|code|pre|ul|ol|blockquote|h[1-6]|a)\b/i.test(editor.innerHTML);
+            if (isRendered) {
+              const raw = domToPlainMarkdown(editor);
+              editor.textContent = raw;
+              row.fields[fieldIndex] = editor.innerHTML;
+              scheduleSave();
+            } else {
+              renderMarkdownIntoEditor(editor, row, fieldIndex, true);
+            }
+            return;
+          }
+          handleEditorKeys(e);
+        });
         wrap.appendChild(editor); line.appendChild(wrap);
       });
       const del = document.createElement("button"); del.className = "row-delete"; del.type = "button"; del.title = "Delete card"; del.setAttribute("aria-label","Delete card"); del.textContent = "×";
@@ -296,9 +310,8 @@
       return;
     }
 
-    const html = e.clipboardData?.getData("text/html") || "";
     const plain = e.clipboardData?.getData("text/plain") || "";
-    if (!html && plain && hasMarkdownSyntax(plain)) {
+    if (plain && hasMarkdownSyntax(plain)) {
       e.preventDefault();
       document.execCommand("insertHTML", false, markdownToHtml(plain));
       updateActiveEditor();
@@ -336,7 +349,6 @@
       const number = e.altKey ? Math.max(1, state.clozeCounter - 1) : state.clozeCounter++;
 
       if (selection) {
-        // Words are selected: enclose fully as native Anki cloze
         const wrapped = `{{c${number}::${selection.text}}}`;
         selection.range.deleteContents();
         const textNode = document.createTextNode(wrapped);
@@ -350,7 +362,6 @@
         return;
       }
 
-      // No words selected: open cloze only if none is currently open; otherwise close it
       if (state.clozeOpen !== null) {
         if (!e.altKey) state.clozeCounter = Math.max(1, state.clozeCounter - 1);
         insertText("}}");
