@@ -201,68 +201,138 @@
   const latest=saved.cards[saved.cards.length-1];
   if(latest){loadCard(latest);$("editorTitle").textContent="Continue editing";setStatus("Saved locally",true);}
 
-  // === BEGIN CLOZE WRAP FEATURE (CONTAINED) ===
-  (() => {
-    const rowsHost = $("rows");
-    if (!rowsHost || rowsHost.dataset.clozeWrapReady) return;
-    rowsHost.dataset.clozeWrapReady = "1";
+// === BEGIN ANKI-STYLE CLOZE MIMIC (CONTAINED) ===
+(() => {
+  const host = $("rows");
+  if (!host || host.dataset.ankiClozeMimic) return;
+  host.dataset.ankiClozeMimic = "1";
 
-    function resolveEditor(node) {
-      if (!node) return null;
-      const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
-      const editor = el?.closest?.(".editable");
-      return editor && rowsHost.contains(editor) ? editor : null;
-    }
+  let lastRange = null;
+  let lastEditor = null;
 
-    function wrapSelection(reuseNumber = false) {
-      const sel = window.getSelection();
-      if (!sel || sel.rangeCount === 0) return false;
-      const range = sel.getRangeAt(0);
-      if (range.collapsed) return false;
+  function getFieldClozeNumbers(editor) {
+    const text = editor?.textContent || "";
+    const nums = [...text.matchAll(/\{\{c(\d+)::/g)].map((m) => Number(m[1]));
+    return nums.length ? nums : [];
+  }
 
-      const editor = resolveEditor(range.commonAncestorContainer) || resolveEditor(sel.anchorNode);
-      if (!editor) return false;
+  function nextClozeNumber(editor, reuseSame) {
+    const nums = getFieldClozeNumbers(editor);
+    const maxExisting = nums.length ? Math.max(...nums) : 0;
+    const base = Math.max(maxExisting, (state.clozeCounter || 1) - 1);
+    const chosen = reuseSame ? Math.max(1, base) : Math.max(1, maxExisting + 1);
+    state.clozeCounter = chosen + 1;
+    return chosen;
+  }
 
-      const clozeNum = reuseNumber
-        ? Math.max(1, state.clozeCounter - 1)
-        : state.clozeCounter++;
+  function resolveEditor(node) {
+    if (!node) return null;
+    const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+    const ed = el?.closest?.(".editable");
+    return ed && host.contains(ed) ? ed : null;
+  }
+
+  function saveSelection() {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
+    const range = sel.getRangeAt(0);
+    const ed = resolveEditor(range.commonAncestorContainer) || resolveEditor(sel.anchorNode);
+    if (!ed) return;
+    lastEditor = ed;
+    lastRange = range.cloneRange();
+  }
+
+  document.addEventListener("selectionchange", saveSelection, true);
+
+  function applyAnkiCloze(reuseSame = false) {
+    const sel = window.getSelection();
+    const liveRange = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+    const editor =
+      (liveRange && (resolveEditor(liveRange.commonAncestorContainer) || resolveEditor(sel.anchorNode))) ||
+      (lastEditor?.isConnected ? lastEditor : null) ||
+      resolveEditor(document.activeElement);
+
+    if (!editor) return false;
+    const range =
+      liveRange && editor.contains(liveRange.commonAncestorContainer)
+        ? liveRange
+        : lastRange && editor.contains(lastRange.commonAncestorContainer)
+          ? lastRange
+          : null;
+
+    const num = nextClozeNumber(editor, reuseSame);
+    const open = `{{c${num}::`;
+    const close = "}}";
+
+    // Collapsed caret: mimic Anki's open/close insertion without wiping anything.
+    if (!range || range.collapsed) {
+      const targetRange = range || document.createRange();
+      if (!range) {
+        targetRange.selectNodeContents(editor);
+        targetRange.collapse(false);
+      }
+      const token = document.createTextNode(state.clozeOpen ? close : open);
+      targetRange.insertNode(token);
+      state.clozeOpen = state.clozeOpen ? null : num;
+
+      const caret = document.createRange();
+      caret.setStartAfter(token);
+      caret.collapse(true);
+      sel?.removeAllRanges?.();
+      sel?.addRange?.(caret);
+    } else {
+      // Non-collapsed selection: wrap inner content via a DocumentFragment splice.
+      const openNode = document.createTextNode(open);
+      const closeNode = document.createTextNode(close);
+      const extracted = range.extractContents();
+      const frag = document.createDocumentFragment();
+      frag.append(openNode, extracted, closeNode);
+      range.insertNode(frag);
       state.clozeOpen = null;
 
-      const openText = document.createTextNode(`{{c${clozeNum}::`);
-      const closeText = document.createTextNode("}}");
-      const content = range.extractContents();
-      const frag = document.createDocumentFragment();
-      frag.append(openText, content, closeText);
-      range.insertNode(frag);
-
-      const after = document.createRange();
-      after.setStartAfter(closeText);
-      after.collapse(true);
-      sel.removeAllRanges();
-      sel.addRange(after);
-
-      const row = state.rows.find((r) => r.id === editor.dataset.row);
-      const fieldIdx = Number(editor.dataset.field);
-      if (row && !Number.isNaN(fieldIdx)) {
-        row.fields[fieldIdx] = editor.innerHTML;
-        scheduleSave();
-      }
-      return true;
+      const caret = document.createRange();
+      caret.setStartAfter(closeNode);
+      caret.collapse(true);
+      sel?.removeAllRanges?.();
+      sel?.addRange?.(caret);
     }
 
-    window.addEventListener("keydown", (e) => {
-      if (!(e.ctrlKey || e.metaKey) || !e.shiftKey) return;
-      if (e.code !== "KeyC" && e.key?.toLowerCase() !== "c") return;
+    // Single sync back to state.rows (no renderRows() wipe).
+    const row = state.rows.find((r) => r.id === editor.dataset.row);
+    const fieldIdx = Number(editor.dataset.field);
+    if (row && !Number.isNaN(fieldIdx)) {
+      row.fields[fieldIdx] = editor.innerHTML;
+      scheduleSave();
+    }
+    return true;
+  }
 
-      const sel = window.getSelection();
-      if (!sel || sel.rangeCount === 0 || sel.getRangeAt(0).collapsed) return;
+  // Optional toolbar buttons if present in your HTML.
+  $("clozeBtn")?.addEventListener("click", () => applyAnkiCloze(false));
+  $("clozeSameBtn")?.addEventListener("click", () => applyAnkiCloze(true));
+
+  // Shortcut routing: Alt+Shift+C (fallback) and Ctrl/Cmd+Shift+C.
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      const isC = e.code === "KeyC" || e.key?.toLowerCase() === "c";
+      if (!isC || !e.shiftKey) return;
+      const isPrimary = (e.ctrlKey || e.metaKey) && !e.altKey;
+      const isSamePrimary = (e.ctrlKey || e.metaKey) && e.altKey;
+      const isFallback = e.altKey && !e.ctrlKey && !e.metaKey;
+      if (!isPrimary && !isSamePrimary && !isFallback) return;
+
+      const ed = resolveEditor(document.activeElement) || (lastEditor?.isConnected ? lastEditor : null);
+      if (!ed) return;
 
       e.preventDefault();
       e.stopImmediatePropagation();
-      wrapSelection(Boolean(e.altKey));
-    }, true);
+      applyAnkiCloze(isSamePrimary);
+    },
+    true
+  );
 
-    window.__ankiClozeWrap = wrapSelection;
-  })();
-  // === END CLOZE WRAP FEATURE (CONTAINED) ===
+  window.__ankiClozeMimic = applyAnkiCloze;
+})();
+// === END ANKI-STYLE CLOZE MIMIC (CONTAINED) ===
 })();
