@@ -4,7 +4,7 @@
   const state = { rows: [], selectedTag: null, editingId: null, clozeCounter: 1, clozeOpen: null, dirty: false };
   let saveTimer, toastTimer;
 
-  const escapeHtml = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&','<':'<','>':'>','"':'"',"'":'''}[c]));
+  const escapeHtml = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const cleanText = (s) => (s || "").trim();
   function notify(message) {
     const el = $("toast"); el.textContent = message; el.classList.add("show");
@@ -96,50 +96,21 @@
     scheduleSave();
   }
   function insertText(text) { if (!activeEditor) return; document.execCommand("insertText", false, text); updateActiveEditor(); }
-  function getSelectedRangeInEditor(editor) {
-    const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
-    const range = sel.getRangeAt(0);
-    if (!editor.contains(range.commonAncestorContainer)) return null;
-    if (!sel.toString().trim().length) return null;
-    return { sel, range };
-  }
   function handleEditorKeys(e) {
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") {
       e.preventDefault();
-      const editor = e.currentTarget;
-      activeEditor = editor;
-      const selection = getSelectedRangeInEditor(editor);
-      const number = e.altKey ? Math.max(1, state.clozeCounter - 1) : state.clozeCounter++;
-
-      if (selection) {
-        // Words are selected: enclose the full selection in a cloze.
-        const { sel, range } = selection;
-        const fragment = range.extractContents();
-        const openNode = document.createTextNode(`{{c${number}::`);
-        const closeNode = document.createTextNode("}}");
-        range.insertNode(closeNode);
-        range.insertNode(fragment);
-        range.insertNode(openNode);
-
-        const after = document.createRange();
-        after.setStartAfter(closeNode);
-        after.collapse(true);
-        sel.removeAllRanges();
-        sel.addRange(after);
-
-        state.clozeOpen = null;
-        updateActiveEditor();
-        return;
-      }
-
       if (state.clozeOpen !== null) {
         // Both cloze shortcuts close an open cloze when pressed again.
         insertText("}}"); state.clozeOpen = null;
-      } else {
-        // Open-ended cloze only when no words are selected.
+      } else if (e.altKey) {
+        // Reuse the most recently allocated number; repeated use toggles
+        // between opening and closing the same-number cloze.
+        const number = Math.max(1, state.clozeCounter - 1);
         insertText(`{{c${number}::`);
         state.clozeOpen = number;
+      } else {
+        const number = state.clozeCounter++;
+        insertText(`{{c${number}::`); state.clozeOpen = number;
       }
     }
   }
