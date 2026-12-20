@@ -208,13 +208,23 @@
     if (!rowsHost || rowsHost.getAttribute(CLOZE_ATTR)) return;
     rowsHost.setAttribute(CLOZE_ATTR, "true");
 
+    let suppressNextReplacementAt = 0;
+
+    function isClozeShortcut(e) {
+      const hasModifier = e.ctrlKey || e.metaKey;
+      const isC = e.code === "KeyC" || (typeof e.key === "string" && e.key.toLowerCase() === "c");
+      return hasModifier && e.shiftKey && isC;
+    }
+
     function getActiveEditable() {
       const sel = window.getSelection();
-      const anchorEl = sel && sel.anchorNode
-        ? (sel.anchorNode.nodeType === Node.ELEMENT_NODE ? sel.anchorNode : sel.anchorNode.parentElement)
-        : null;
-      const target = anchorEl?.closest?.(".editable") || document.activeElement?.closest?.(".editable");
-      return rowsHost.contains(target) ? target : null;
+      const nodes = [sel?.anchorNode, sel?.focusNode, document.activeElement].filter(Boolean);
+      for (const node of nodes) {
+        const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+        const editor = el?.closest?.(".editable");
+        if (editor && rowsHost.contains(editor)) return editor;
+      }
+      return null;
     }
 
     function syncRowFromEditor(editor) {
@@ -229,59 +239,72 @@
 
     function wrapSelectionWithCloze(editor, reuseNumber) {
       const sel = window.getSelection();
-      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return false;
+      if (!sel || sel.rangeCount === 0) return false;
 
       const range = sel.getRangeAt(0);
-      if (!editor.contains(range.commonAncestorContainer)) return false;
+      if (range.collapsed || !editor.contains(range.commonAncestorContainer)) return false;
 
-      const selectedText = sel.toString();
-      if (!selectedText.trim()) return false;
+      const selectedText = range.toString();
+      if (!selectedText.length) return false;
 
-      // Match Anki's behavior: Alt+Ctrl+Shift+C reuses the last cloze number; Ctrl+Shift+C increments.
-      let clozeNum;
-      if (reuseNumber) {
-        clozeNum = Math.max(1, state.clozeCounter - 1);
-      } else {
-        clozeNum = state.clozeCounter++;
+      try {
+        const clozeNum = reuseNumber
+          ? Math.max(1, state.clozeCounter - 1)
+          : state.clozeCounter++;
+        state.clozeOpen = null;
+
+        const openToken = document.createTextNode(`{{c${clozeNum}::`);
+        const closeToken = document.createTextNode("}}");
+
+        const extracted = range.extractContents();
+        const wrapper = document.createDocumentFragment();
+        wrapper.append(openToken, extracted, closeToken);
+
+        range.deleteContents();
+        range.insertNode(wrapper);
+
+        const afterRange = document.createRange();
+        afterRange.setStartAfter(closeToken);
+        afterRange.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(afterRange);
+
+        syncRowFromEditor(editor);
+        return true;
+      } catch (err) {
+        console.warn("Cloze wrap fallback triggered:", err);
+        return false;
       }
-      state.clozeOpen = null;
-
-      const openToken = document.createTextNode(`{{c${clozeNum}::`);
-      const closeToken = document.createTextNode("}}");
-
-      // Extract rather than surroundContents so selections spanning formatting tags don't throw.
-      const fragment = range.extractContents();
-      const wrapper = document.createDocumentFragment();
-      wrapper.append(openToken, fragment, closeToken);
-
-      range.deleteContents();
-      range.insertNode(wrapper);
-
-      // Move caret right after "}}" so typing continues naturally.
-      const afterRange = document.createRange();
-      afterRange.setStartAfter(closeToken);
-      afterRange.collapse(true);
-      sel.removeAllRanges();
-      sel.addRange(afterRange);
-
-      syncRowFromEditor(editor);
-      return true;
     }
 
-    document.addEventListener(
+    window.addEventListener(
       "keydown",
       (e) => {
-        if (!(e.ctrlKey || e.metaKey) || !e.shiftKey || e.key.toLowerCase() !== "c") return;
+        if (!isClozeShortcut(e)) return;
         const editor = getActiveEditable();
         if (!editor) return;
 
         const sel = window.getSelection();
-        if (!sel || sel.isCollapsed || !sel.toString().trim()) return;
+        const range = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+        if (!range || range.collapsed || !range.toString().length) return;
 
-        // Stop the existing handleEditorKeys/browser handler only when wrapping selected text.
         e.preventDefault();
-        e.stopImmediatePropagation();
+        e.stopPropagation();
+        if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+
+        suppressNextReplacementAt = Date.now() + 120;
         wrapSelectionWithCloze(editor, Boolean(e.altKey));
+      },
+      true
+    );
+
+    rowsHost.addEventListener(
+      "beforeinput",
+      (e) => {
+        if (Date.now() > suppressNextReplacementAt) return;
+        if (e.inputType === "insertReplacementText" || e.inputType === "insertText") {
+          e.preventDefault();
+        }
       },
       true
     );
