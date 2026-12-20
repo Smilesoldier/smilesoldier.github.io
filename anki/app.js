@@ -6,6 +6,157 @@
 
   const escapeHtml = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&','<':'<','>':'>','"':'"',"'":'''}[c]));
   const cleanText = (s) => (s || "").trim();
+  const stripHtml = (s) => String(s || "").replace(/<[^>]*>/g, " ").replace(/ /gi, " ");
+
+  function hasMarkdownSyntax(text) {
+    return /(^|\n)\s{0,3}(#{1,6}\s|[-*+]\s|\d+\.\s|>\s|```)|(\*\*|__|~~|`|\$\$?.+?\$\$?|\[[^\]]+\]\([^)]+\))/m.test(text);
+  }
+
+  function sanitizeUrl(url) {
+    const trimmed = String(url || "").trim();
+    if (/^(https?:|mailto:|data:image\/)/i.test(trimmed)) return trimmed;
+    return "#";
+  }
+
+  function markdownToHtml(input) {
+    const raw = String(input || "").replace(/\r\n?/g, "\n");
+    if (!raw.trim()) return "";
+
+    // Protect Anki cloze tokens like {{c1::answer}} or {{c1::answer::hint}}
+    const clozes = [];
+    let text = raw.replace(/\{\{c\d+::[\s\S]*?\}\}/g, (match) => {
+      const token = `@@CLOZE_${clozes.length}@@`;
+      clozes.push(match);
+      return token;
+    });
+
+    // Extract fenced code blocks first
+    const codeBlocks = [];
+    text = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, _lang, code) => {
+      const token = `@@CODEBLOCK_${codeBlocks.length}@@`;
+      codeBlocks.push(`<pre><code>${escapeHtml(code.replace(/\n$/, ""))}</code></pre>`);
+      return token;
+    });
+
+    const inlineFormat = (line) => {
+      const inlineCodes = [];
+      let out = line.replace(/`([^`\n]+)`/g, (_, code) => {
+        const token = `@@INLINECODE_${inlineCodes.length}@@`;
+        inlineCodes.push(`<code>${escapeHtml(code)}</code>`);
+        return token;
+      });
+
+      out = escapeHtml(out);
+      out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => `<a href="${escapeHtml(sanitizeUrl(href))}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+      out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      out = out.replace(/__([^_]+)__/g, "<strong>$1</strong>");
+      out = out.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+      out = out.replace(/(^|[^\*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+      out = out.replace(/(^|[^_])_([^_\n]+)_(?!_)/g, "$1<em>$2</em>");
+
+      out = out.replace(/@@INLINECODE_(\d+)@@/g, (_, i) => inlineCodes[Number(i)] ?? "");
+      return out;
+    };
+
+    const lines = text.split("\n");
+    const blocks = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+
+      if (!line.trim()) {
+        i++;
+        continue;
+      }
+
+      const codeMatch = line.match(/^@@CODEBLOCK_(\d+)@@$/);
+      if (codeMatch) {
+        blocks.push(codeBlocks[Number(codeMatch[1])] ?? "");
+        i++;
+        continue;
+      }
+
+      const headingMatch = line.match(/^(#{1,6})\s+(.*)$/);
+      if (headingMatch) {
+        const level = headingMatch[1].length;
+        blocks.push(`<h${level}>${inlineFormat(headingMatch[2])}</h${level}>`);
+        i++;
+        continue;
+      }
+
+      if (/^>\s?/.test(line)) {
+        const quoteLines = [];
+        while (i < lines.length && /^>\s?/.test(lines[i])) {
+          quoteLines.push(lines[i].replace(/^>\s?/, ""));
+          i++;
+        }
+        blocks.push(`<blockquote>${quoteLines.map(inlineFormat).join("<br>")}</blockquote>`);
+        continue;
+      }
+
+      if (/^[-*+]\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^[-*+]\s+/.test(lines[i])) {
+          items.push(`<li>${inlineFormat(lines[i].replace(/^[-*+]\s+/, ""))}</li>`);
+          i++;
+        }
+        blocks.push(`<ul>${items.join("")}</ul>`);
+        continue;
+      }
+
+      if (/^\d+\.\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\d+\.\s+/.test(lines[i])) {
+          items.push(`<li>${inlineFormat(lines[i].replace(/^\d+\.\s+/, ""))}</li>`);
+          i++;
+        }
+        blocks.push(`<ol>${items.join("")}</ol>`);
+        continue;
+      }
+
+      const paraLines = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !/^@@CODEBLOCK_\d+@@$/.test(lines[i]) &&
+        !/^(#{1,6})\s+/.test(lines[i]) &&
+        !/^>\s?/.test(lines[i]) &&
+        !/^[-*+]\s+/.test(lines[i]) &&
+        !/^\d+\.\s+/.test(lines[i])
+      ) {
+        paraLines.push(inlineFormat(lines[i]));
+        i++;
+      }
+      blocks.push(`<p>${paraLines.join("<br>")}</p>`);
+    }
+
+    let html = blocks.join("");
+    html = html.replace(/@@CLOZE_(\d+)@@/g, (_, i) => escapeHtml(clozes[Number(i)] ?? ""));
+    return html;
+  }
+
+  function editorToMarkdownText(editor) {
+    const clone = editor.cloneNode(true);
+    clone.querySelectorAll("br").forEach((br) => br.replaceWith("\n"));
+    clone.querySelectorAll("p, div, h1, h2, h3, h4, h5, h6, blockquote, pre, li").forEach((el, idx) => {
+      if (el.tagName === "LI") {
+        const prefix = el.parentElement?.tagName === "OL" ? "1. " : "- ";
+        el.prepend(prefix);
+        el.append("\n");
+      } else if (idx > 0) {
+        el.prepend("\n");
+      }
+    });
+    clone.querySelectorAll("strong, b").forEach((el) => el.replaceWith(`**${el.textContent}**`));
+    clone.querySelectorAll("em, i").forEach((el) => el.replaceWith(`*${el.textContent}*`));
+    clone.querySelectorAll("del, s").forEach((el) => el.replaceWith(`~~${el.textContent}~~`));
+    clone.querySelectorAll("code").forEach((el) => {
+      if (el.parentElement?.tagName !== "PRE") el.replaceWith(`\`${el.textContent}\``);
+    });
+    return clone.textContent || "";
+  }
+
   function notify(message) {
     const el = $("toast"); el.textContent = message; el.classList.add("show");
     clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
@@ -32,6 +183,17 @@
         const editor = makeEditor(html, `Card ${index+1} · ${getNames()[fieldIndex] || "Unnamed field"}`);
         editor.dataset.row = row.id; editor.dataset.field = fieldIndex;
         editor.addEventListener("input", () => { row.fields[fieldIndex] = editor.innerHTML; scheduleSave(); });
+        editor.addEventListener("blur", () => {
+          const md = editorToMarkdownText(editor);
+          if (state.clozeOpen === null && hasMarkdownSyntax(md)) {
+            const converted = markdownToHtml(md);
+            if (converted && converted !== editor.innerHTML) {
+              editor.innerHTML = converted;
+              row.fields[fieldIndex] = converted;
+              scheduleSave();
+            }
+          }
+        });
         editor.addEventListener("paste", handlePaste);
         editor.addEventListener("keydown", handleEditorKeys);
         wrap.appendChild(editor); line.appendChild(wrap);
@@ -99,52 +261,40 @@
     passive: true,
     capture: true,
   });
+  document.addEventListener("wheel", (e) => { if (e.deltaY > 0) tryAppendRow(e.target, true); }, { passive: true, capture: true });
+  document.addEventListener("touchstart", (e) => { lastTouchY = e.touches?.[0]?.clientY ?? null; }, { passive: true, capture: true });
+  document.addEventListener("touchmove", (e) => {
+    const y = e.touches?.[0]?.clientY;
+    if (lastTouchY !== null && typeof y === "number" && lastTouchY - y > 8) tryAppendRow(e.target, true);
+    lastTouchY = y ?? null;
+  }, { passive: true, capture: true });
 
-  document.addEventListener(
-    "wheel",
-    (e) => {
-      if (e.deltaY > 0) tryAppendRow(e.target, true);
-    },
-    { passive: true, capture: true }
-  );
-
-  document.addEventListener(
-    "touchstart",
-    (e) => {
-      lastTouchY = e.touches?.[0]?.clientY ?? null;
-    },
-    { passive: true, capture: true }
-  );
-
-  document.addEventListener(
-    "touchmove",
-    (e) => {
-      const y = e.touches?.[0]?.clientY;
-      if (lastTouchY !== null && typeof y === "number" && lastTouchY - y > 8) {
-        tryAppendRow(e.target, true);
-      }
-      lastTouchY = y ?? null;
-    },
-    { passive: true, capture: true }
-  );
   function handlePaste(e) {
     const items = [...(e.clipboardData?.items || [])];
     const hasImage = items.some(item => item.type.startsWith("image/"));
-    if (!hasImage) return; // Keep the browser's rich-text paste behavior for text.
-    e.preventDefault();
-    for (const item of items) {
-      if (item.type.startsWith("image/")) {
-        const file = item.getAsFile(); if (!file) continue;
-        const reader = new FileReader();
-        reader.onload = () => {
-          const img = document.createElement("img"); img.src = reader.result; img.alt = file.name || "Pasted image";
-          insertNodeAtCursor(img); updateActiveEditor();
-        };
-        reader.readAsDataURL(file);
+    if (hasImage) {
+      e.preventDefault();
+      for (const item of items) {
+        if (item.type.startsWith("image/")) {
+          const file = item.getAsFile(); if (!file) continue;
+          const reader = new FileReader();
+          reader.onload = () => {
+            const img = document.createElement("img"); img.src = reader.result; img.alt = file.name || "Pasted image";
+            insertNodeAtCursor(img); updateActiveEditor();
+          };
+          reader.readAsDataURL(file);
+        }
       }
+      return;
     }
-    const text = e.clipboardData.getData("text/html") || e.clipboardData.getData("text/plain");
-    if (text && !hasImage) document.execCommand("insertHTML", false, text);
+
+    const html = e.clipboardData?.getData("text/html") || "";
+    const plain = e.clipboardData?.getData("text/plain") || "";
+    if (!html && plain && hasMarkdownSyntax(plain)) {
+      e.preventDefault();
+      document.execCommand("insertHTML", false, markdownToHtml(plain));
+      updateActiveEditor();
+    }
   }
   let activeEditor = null;
   document.addEventListener("focusin", e => { if (e.target.classList?.contains("editable")) activeEditor = e.target; });
@@ -164,11 +314,8 @@
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") {
       e.preventDefault();
       if (state.clozeOpen !== null) {
-        // Both cloze shortcuts close an open cloze when pressed again.
         insertText("}}"); state.clozeOpen = null;
       } else if (e.altKey) {
-        // Reuse the most recently allocated number; repeated use toggles
-        // between opening and closing the same-number cloze.
         const number = Math.max(1, state.clozeCounter - 1);
         insertText(`{{c${number}::`);
         state.clozeOpen = number;
@@ -189,7 +336,7 @@
         const i = data.cards.findIndex(c => c.id === state.editingId);
         if (i >= 0) data.cards[i] = {...data.cards[i], ...current, id:state.editingId};
         else data.cards.push({...current,id:state.editingId});
-      } else if (state.rows.some(r => r.fields.some(v => cleanText(v)))) {
+      } else if (state.rows.some(r => r.fields.some(v => cleanText(stripHtml(v))))) {
         state.editingId = crypto.randomUUID ? crypto.randomUUID() : String(Date.now());
         data.cards.push({...current,id:state.editingId});
       }
@@ -241,8 +388,8 @@
   }
   function exportCSV() {
     const names=getNames(), delimiter=$("delimiter").value;
-    const rows=state.rows.filter(r=>r.fields.some(v=>cleanText(v)));
-    const active=names.map((name,i)=>({name,index:i})).filter(x=>x.name || rows.some(r=>cleanText(r.fields[x.index])));
+    const rows=state.rows.filter(r=>r.fields.some(v=>cleanText(stripHtml(v))));
+    const active=names.map((name,i)=>({name,index:i})).filter(x=>x.name || rows.some(r=>cleanText(stripHtml(r.fields[x.index]))));
     if (!active.length || !rows.length) { notify("Add card content before exporting."); return; }
     const lines=[active.map(x=>csvEscape(x.name,delimiter)).join(delimiter)];
     rows.forEach(row=>lines.push(active.map(x=>csvEscape(row.fields[x.index]||"",delimiter)).join(delimiter)));
