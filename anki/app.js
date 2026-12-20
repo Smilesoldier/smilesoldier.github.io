@@ -157,6 +157,22 @@
     return clone.textContent || "";
   }
 
+  function convertEditorMarkdownIfNeeded(editor, row, fieldIndex) {
+    // Only convert when there are no rendered formatting tags yet, so we don't double-parse
+    const hasRichTags = /<(strong|b|em|i|del|s|code|pre|ul|ol|li|blockquote|h[1-6]|a|img)\b/i.test(editor.innerHTML);
+    if (hasRichTags) return;
+
+    const rawText = editor.innerText || editor.textContent || "";
+    if (!hasMarkdownSyntax(rawText)) return;
+
+    const converted = markdownToHtml(rawText);
+    if (converted && converted !== editor.innerHTML) {
+      editor.innerHTML = converted;
+      row.fields[fieldIndex] = converted;
+      scheduleSave();
+    }
+  }
+
   function notify(message) {
     const el = $("toast"); el.textContent = message; el.classList.add("show");
     clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
@@ -183,16 +199,8 @@
         const editor = makeEditor(html, `Card ${index+1} · ${getNames()[fieldIndex] || "Unnamed field"}`);
         editor.dataset.row = row.id; editor.dataset.field = fieldIndex;
         editor.addEventListener("input", () => { row.fields[fieldIndex] = editor.innerHTML; scheduleSave(); });
-        editor.addEventListener("blur", () => {
-          const md = editorToMarkdownText(editor);
-          if (state.clozeOpen === null && hasMarkdownSyntax(md)) {
-            const converted = markdownToHtml(md);
-            if (converted && converted !== editor.innerHTML) {
-              editor.innerHTML = converted;
-              row.fields[fieldIndex] = converted;
-              scheduleSave();
-            }
-          }
+        editor.addEventListener("focusout", () => {
+          if (state.clozeOpen === null) convertEditorMarkdownIfNeeded(editor, row, fieldIndex);
         });
         editor.addEventListener("paste", handlePaste);
         editor.addEventListener("keydown", handleEditorKeys);
@@ -310,21 +318,50 @@
     scheduleSave();
   }
   function insertText(text) { if (!activeEditor) return; document.execCommand("insertText", false, text); updateActiveEditor(); }
+
+  function getSelectedTextInEditor(editor) {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+    const range = sel.getRangeAt(0);
+    if (!editor.contains(range.commonAncestorContainer)) return null;
+    const text = sel.toString();
+    return text.trim().length > 0 ? { sel, range, text } : null;
+  }
+
   function handleEditorKeys(e) {
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") {
       e.preventDefault();
+      const editor = e.currentTarget;
+      const selection = getSelectedTextInEditor(editor);
+      const number = e.altKey ? Math.max(1, state.clozeCounter - 1) : state.clozeCounter++;
+
+      if (selection) {
+        // Words are selected: enclose fully as native Anki cloze
+        const wrapped = `{{c${number}::${selection.text}}}`;
+        selection.range.deleteContents();
+        const textNode = document.createTextNode(wrapped);
+        selection.range.insertNode(textNode);
+        selection.range.setStartAfter(textNode);
+        selection.range.collapse(true);
+        selection.sel.removeAllRanges();
+        selection.sel.addRange(selection.range);
+        state.clozeOpen = null;
+        updateActiveEditor();
+        return;
+      }
+
+      // No words selected: open cloze only if none is currently open; otherwise close it
       if (state.clozeOpen !== null) {
-        insertText("}}"); state.clozeOpen = null;
-      } else if (e.altKey) {
-        const number = Math.max(1, state.clozeCounter - 1);
+        if (!e.altKey) state.clozeCounter = Math.max(1, state.clozeCounter - 1);
+        insertText("}}");
+        state.clozeOpen = null;
+      } else {
         insertText(`{{c${number}::`);
         state.clozeOpen = number;
-      } else {
-        const number = state.clozeCounter++;
-        insertText(`{{c${number}::`); state.clozeOpen = number;
       }
     }
   }
+
   function scheduleSave() { state.dirty = true; setStatus("Unsaved changes"); clearTimeout(saveTimer); saveTimer = setTimeout(saveAll, 700); }
   function snapshot() {
     return { version:1, fields:getNames(), tags:$("tagInput").value, rows:state.rows, savedAt:new Date().toISOString() };
