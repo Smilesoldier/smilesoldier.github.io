@@ -27,7 +27,9 @@
     if (!state.rows.length) { host.innerHTML = '<div class="empty-state">No cards in this batch. Add a row to begin.</div>'; }
     state.rows.forEach((row, index) => {
       const line = document.createElement("div"); line.className = "card-row"; line.dataset.id = row.id;
-      row.fields.forEach((html, fieldIndex) => {
+      const fields = Array.isArray(row.fields) && row.fields.length === 3 ? row.fields : ["","",""];
+      row.fields = fields;
+      fields.forEach((html, fieldIndex) => {
         const wrap = document.createElement("div"); wrap.className = "field-wrap";
         const editor = makeEditor(html, `Card ${index+1} · ${getNames()[fieldIndex] || "Unnamed field"}`);
         editor.dataset.row = row.id; editor.dataset.field = fieldIndex;
@@ -37,7 +39,7 @@
         wrap.appendChild(editor); line.appendChild(wrap);
       });
       const del = document.createElement("button"); del.className = "row-delete"; del.type = "button"; del.title = "Delete card"; del.setAttribute("aria-label","Delete card"); del.textContent = "×";
-      del.addEventListener("click", () => { state.rows = state.rows.filter(r => r.id !== row.id); renderRows(); scheduleSave(); });
+      del.addEventListener("click", () => { state.rows = state.rows.filter(r => r.id !== row.id); if (!state.rows.length) state.rows = [newRow()]; renderRows(); scheduleSave(); });
       line.appendChild(del); host.appendChild(line);
     });
     $("rowCount").textContent = `${state.rows.length} card${state.rows.length===1?"":"s"} in batch`;
@@ -45,14 +47,11 @@
   }
   function addRow(focus=true) {
     state.rows.push(newRow()); renderRows(); scheduleSave();
-    if (focus) {
+    if (focus === true) {
       const editors = $("rows").querySelectorAll(".editable");
       editors[editors.length-3]?.focus();
     }
   }
-  // Infinite-feeling entry: reaching the bottom of the page adds one more
-  // blank card row. The threshold is smaller than a row's usual height so
-  // adding a row does not immediately trigger another one.
   let lastAutoAddAt = 0;
   function maybeAppendRowOnScroll() {
     const distance = document.documentElement.scrollHeight - (window.scrollY + window.innerHeight);
@@ -66,7 +65,7 @@
   function handlePaste(e) {
     const items = [...(e.clipboardData?.items || [])];
     const hasImage = items.some(item => item.type.startsWith("image/"));
-    if (!hasImage) return; // Keep the browser's rich-text paste behavior for text.
+    if (!hasImage) return;
     e.preventDefault();
     for (const item of items) {
       if (item.type.startsWith("image/")) {
@@ -79,8 +78,6 @@
         reader.readAsDataURL(file);
       }
     }
-    const text = e.clipboardData.getData("text/html") || e.clipboardData.getData("text/plain");
-    if (text && !hasImage) document.execCommand("insertHTML", false, text);
   }
   let activeEditor = null;
   document.addEventListener("focusin", e => { if (e.target.classList?.contains("editable")) activeEditor = e.target; });
@@ -100,11 +97,8 @@
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") {
       e.preventDefault();
       if (state.clozeOpen !== null) {
-        // Both cloze shortcuts close an open cloze when pressed again.
         insertText("}}"); state.clozeOpen = null;
       } else if (e.altKey) {
-        // Reuse the most recently allocated number; repeated use toggles
-        // between opening and closing the same-number cloze.
         const number = Math.max(1, state.clozeCounter - 1);
         insertText(`{{c${number}::`);
         state.clozeOpen = number;
@@ -161,7 +155,8 @@
     const card=matches[matches.length-1]; loadCard(card); notify(`${matches.length} card${matches.length===1?"":"s"} found · loaded most recent`);
   }
   function loadCard(card) {
-    state.editingId=card.id; state.rows=card.rows || [newRow()];
+    state.editingId=card.id;
+    state.rows = Array.isArray(card.rows) && card.rows.length ? card.rows : [newRow()];
     [0,1,2].forEach(i=>$("name"+i).value=card.fields?.[i] ?? ["Front","Back","Extra"][i]);
     $("tagInput").value=card.tags||""; $("editorTitle").textContent="Saved card batch"; renderRows();
   }
@@ -190,14 +185,13 @@
   $("tagInput").addEventListener("input",scheduleSave);
   $("saveBtn").addEventListener("click",()=>{saveAll();notify("Saved in this browser.");});
   $("newBtn").addEventListener("click",startNew);
-  $("addRowBtn").addEventListener("click",addRow); $("addRowBottom").addEventListener("click",addRow);
+  $("addRowBtn").addEventListener("click",()=>addRow(true)); $("addRowBottom").addEventListener("click",()=>addRow(true));
   $("exportBtn").addEventListener("click",exportCSV);
   $("allCardsBtn").addEventListener("click",()=>{state.selectedTag=null;renderTagTree();const d=loadLibrary();if(d.cards.length){loadCard(d.cards[d.cards.length-1]);$("editorTitle").textContent="Most recent saved batch";}else notify("No saved cards yet.");});
   $("addTagBtn").addEventListener("click",()=>{const tag=prompt("Enter a hierarchical tag (example: MGH::01_Cardiology::01_ACLS):");if(tag){$("tagInput").value=$("tagInput").value?$("tagInput").value+", "+tag:tag;scheduleSave();}});
   window.addEventListener("beforeunload",()=>{if(state.dirty)saveAll();});
   const saved=loadLibrary(); renderTagTree(saved); $("cardCount").textContent=`${saved.cards.length} saved`;
   state.rows=[newRow()]; renderRows();
-  // Restore the latest working batch, if one exists.
   const latest=saved.cards[saved.cards.length-1];
   if(latest){loadCard(latest);$("editorTitle").textContent="Continue editing";setStatus("Saved locally",true);}
 
@@ -228,72 +222,33 @@
     const range = sel.getRangeAt(0);
     if (range.collapsed) return false;
 
-    const editor = getEditor(range.commonAncestorContainer) || getEditor(sel.anchorNode);
+    const startEd = getEditor(range.startContainer);
+    const endEd = getEditor(range.endContainer);
+    const editor = startEd && startEd === endEd ? startEd : null;
     if (!editor) return false;
 
-    // 1. Read the highlighted text before mutating.
     const selectedText = range.toString();
     if (!selectedText) return false;
 
     const num = nextClozeNum(editor, reuseSame);
     const wrapped = `{{c${num}::${selectedText}}}`;
 
-    // 2. Delete the selection and re-insert the wrapped string.
     range.deleteContents();
     const textNode = document.createTextNode(wrapped);
     range.insertNode(textNode);
 
-    // 3. Place caret after the closing braces.
     const caret = document.createRange();
     caret.setStartAfter(textNode);
     caret.collapse(true);
     sel.removeAllRanges();
     sel.addRange(caret);
 
-    // 4. Sync state once.
     const row = state.rows.find((r) => r.id === editor.dataset.row);
     const fieldIdx = Number(editor.dataset.field);
     if (row && !Number.isNaN(fieldIdx)) {
       row.fields[fieldIdx] = editor.innerHTML;
       scheduleSave();
     }
-    return true;
-  }
-
-  // Optional: simulate key-by-key typing if an editor listens to input events per char.
-  function retypeCharByCharWithCloze(reuseSame = false, delayMs = 0) {
-    const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0 || sel.getRangeAt(0).collapsed) return false;
-    const range = sel.getRangeAt(0);
-    const editor = getEditor(range.commonAncestorContainer) || getEditor(sel.anchorNode);
-    if (!editor) return false;
-
-    const selectedText = range.toString();
-    if (!selectedText) return false;
-
-    const num = nextClozeNum(editor, reuseSame);
-    const wrapped = `{{c${num}::${selectedText}}}`;
-    range.deleteContents();
-
-    const targetNode = document.createTextNode("");
-    range.insertNode(targetNode);
-
-    let i = 0;
-    const step = () => {
-      if (i < wrapped.length) {
-        targetNode.data += wrapped[i++];
-        editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: wrapped[i - 1] }));
-        if (delayMs > 0) setTimeout(step, delayMs);
-        else step();
-      } else {
-        const caret = document.createRange();
-        caret.setStartAfter(targetNode);
-        caret.collapse(true);
-        sel.removeAllRanges();
-        sel.addRange(caret);
-      }
-    };
-    step();
     return true;
   }
 
@@ -317,7 +272,6 @@
   );
 
   window.__ankiRetypeCloze = retypeSelectionWithCloze;
-  window.__ankiRetypeClozeAnimated = retypeCharByCharWithCloze;
 })();
 // === END RETYPE-CLOZE FEATURE (CONTAINED) ===
 })();
