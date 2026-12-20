@@ -8,6 +8,12 @@
   const cleanText = (s) => (s || "").trim();
   const stripHtml = (s) => String(s || "").replace(/<[^>]*>/g, " ").replace(/ /gi, " ");
 
+  const SLASH_COMMANDS = {
+    "/b": "bold",
+    "/i": "italic",
+    "/u": "underline",
+  };
+
   function hasMarkdownSyntax(text) {
     return /(^|\n)\s{0,3}(#{1,6}\s|[-*+]\s|\d+\.\s|>\s|```)|(\*\*|__|~~|`|\$\$?.+?\$\$?|\[[^\]]+\]\([^)]+\))/m.test(text);
   }
@@ -20,7 +26,6 @@
 
   function domToPlainMarkdown(container) {
     const clone = container.cloneNode(true);
-    // Preserve inline <img> tags as data/src placeholders via a token map if needed
     clone.querySelectorAll("br").forEach((br) => br.replaceWith("\n"));
     clone.querySelectorAll("p, div, h1, h2, h3, h4, h5, h6, blockquote, pre, li").forEach((el, idx) => {
       if (el.tagName === "LI") {
@@ -44,7 +49,6 @@
     const raw = String(input || "").replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ");
     if (!raw.trim()) return "";
 
-    // Protect Anki cloze tokens like {{c1::answer}} or {{c1::answer::hint}}
     const clozes = [];
     let text = raw.replace(/\{\{c\d+::[\s\S]*?\}\}/g, (match) => {
       const token = `@@CLOZE_${clozes.length}@@`;
@@ -52,7 +56,6 @@
       return token;
     });
 
-    // Extract fenced code blocks first
     const codeBlocks = [];
     text = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, _lang, code) => {
       const token = `@@CODEBLOCK_${codeBlocks.length}@@`;
@@ -161,7 +164,6 @@
   function renderMarkdownIntoEditor(editor, row, fieldIndex, force = false) {
     const plain = domToPlainMarkdown(editor);
     if (!force && !hasMarkdownSyntax(plain)) return;
-    // Preserve any embedded <img> tags
     const imgs = [...editor.querySelectorAll("img")].map((img) => img.outerHTML);
     let converted = markdownToHtml(plain);
     if (imgs.length) converted += imgs.join("");
@@ -170,6 +172,46 @@
       row.fields[fieldIndex] = converted;
       scheduleSave();
     }
+  }
+
+  function tryConsumeSlashCommand(editor, row, fieldIndex, triggerChar = "") {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return false;
+    const range = sel.getRangeAt(0);
+    if (!editor.contains(range.startContainer)) return false;
+
+    const node = range.startContainer;
+    if (node.nodeType !== Node.TEXT_NODE) return false;
+
+    const beforeCaret = node.textContent.slice(0, range.startOffset);
+    const match = beforeCaret.match(/(?:^|\s)(\/[biu])$/i);
+    if (!match) return false;
+
+    const cmdKey = match[1].toLowerCase();
+    const command = SLASH_COMMANDS[cmdKey];
+    if (!command) return false;
+
+    const cmdStart = beforeCaret.length - match[1].length;
+    const deleteRange = document.createRange();
+    deleteRange.setStart(node, cmdStart);
+    deleteRange.setEnd(node, range.startOffset);
+    deleteRange.deleteContents();
+
+    const nextRange = document.createRange();
+    nextRange.setStart(node, cmdStart);
+    nextRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(nextRange);
+
+    document.execCommand(command, false, null);
+    if (triggerChar === " ") {
+      document.execCommand("insertText", false, " ");
+    }
+
+    row.fields[fieldIndex] = editor.innerHTML;
+    scheduleSave();
+    notify(`Toggled ${command}`);
+    return true;
   }
 
   function notify(message) {
@@ -197,12 +239,24 @@
         const wrap = document.createElement("div"); wrap.className = "field-wrap";
         const editor = makeEditor(html, `Card ${index+1} · ${getNames()[fieldIndex] || "Unnamed field"}`);
         editor.dataset.row = row.id; editor.dataset.field = fieldIndex;
-        editor.addEventListener("input", () => { row.fields[fieldIndex] = editor.innerHTML; scheduleSave(); });
+        editor.addEventListener("input", (e) => {
+          if (e.inputType === "insertParagraph") {
+            tryConsumeSlashCommand(editor, row, fieldIndex, "");
+          }
+          row.fields[fieldIndex] = editor.innerHTML;
+          scheduleSave();
+        });
         editor.addEventListener("focusout", () => {
           if (state.clozeOpen === null) renderMarkdownIntoEditor(editor, row, fieldIndex, false);
         });
         editor.addEventListener("paste", handlePaste);
         editor.addEventListener("keydown", (e) => {
+          if (e.key === " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            if (tryConsumeSlashCommand(editor, row, fieldIndex, " ")) {
+              e.preventDefault();
+              return;
+            }
+          }
           if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "m") {
             e.preventDefault();
             const isRendered = /<(strong|em|del|code|pre|ul|ol|blockquote|h[1-6]|a)\b/i.test(editor.innerHTML);
@@ -234,8 +288,6 @@
       editors[editors.length-3]?.focus();
     }
   }
-  // Infinite-feeling entry: add a blank row on downward scroll at the bottom,
-  // or on downward wheel/touch gestures when the page cannot scroll further.
   let lastAutoAddAt = 0;
   let lastTouchY = null;
 
@@ -456,7 +508,6 @@
   window.addEventListener("beforeunload",()=>{if(state.dirty)saveAll();});
   const saved=loadLibrary(); renderTagTree(saved); $("cardCount").textContent=`${saved.cards.length} saved`;
   state.rows=[newRow()]; renderRows();
-  // Restore the latest working batch, if one exists.
   const latest=saved.cards[saved.cards.length-1];
   if(latest){loadCard(latest);$("editorTitle").textContent="Continue editing";setStatus("Saved locally",true);}
 })();
