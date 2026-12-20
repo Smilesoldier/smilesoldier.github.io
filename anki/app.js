@@ -201,11 +201,11 @@
   const latest=saved.cards[saved.cards.length-1];
   if(latest){loadCard(latest);$("editorTitle").textContent="Continue editing";setStatus("Saved locally",true);}
 
-// === BEGIN RETYPE-CLOZE RICH-FORMATTING FEATURE (CONTAINED) ===
+// === BEGIN RETYPE-CLOZE FEATURE (CONTAINED) ===
 (() => {
   const host = $("rows");
-  if (!host || host.dataset.retypeClozeRichBound) return;
-  host.dataset.retypeClozeRichBound = "1";
+  if (!host || host.dataset.retypeClozeBound) return;
+  host.dataset.retypeClozeBound = "1";
 
   function getEditor(node) {
     if (!node) return null;
@@ -222,13 +222,7 @@
     return num;
   }
 
-  function serializeRangeHtml(range) {
-    const holder = document.createElement("div");
-    holder.appendChild(range.cloneContents());
-    return holder.innerHTML;
-  }
-
-  function retypeSelectionWithClozeRich(reuseSame = false) {
+  function retypeSelectionWithCloze(reuseSame = false) {
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0) return false;
     const range = sel.getRangeAt(0);
@@ -237,35 +231,69 @@
     const editor = getEditor(range.commonAncestorContainer) || getEditor(sel.anchorNode);
     if (!editor) return false;
 
-    // 1. Capture the highlighted rich HTML before deleting.
-    const richHtml = serializeRangeHtml(range);
-    if (!richHtml && !range.toString().length) return false;
+    // 1. Read the highlighted text before mutating.
+    const selectedText = range.toString();
+    if (!selectedText) return false;
 
     const num = nextClozeNum(editor, reuseSame);
-    const wrappedHtml = `{{c${num}::${richHtml}}}`;
+    const wrapped = `{{c${num}::${selectedText}}}`;
 
-    // 2. Delete the selection and re-insert the wrapped HTML fragment.
+    // 2. Delete the selection and re-insert the wrapped string.
     range.deleteContents();
-    const frag = range.createContextualFragment(wrappedHtml);
-    const lastInserted = frag.lastChild;
-    range.insertNode(frag);
+    const textNode = document.createTextNode(wrapped);
+    range.insertNode(textNode);
 
-    // 3. Place caret after the newly inserted rich cloze.
-    if (lastInserted) {
-      const caret = document.createRange();
-      caret.setStartAfter(lastInserted);
-      caret.collapse(true);
-      sel.removeAllRanges();
-      sel.addRange(caret);
-    }
+    // 3. Place caret after the closing braces.
+    const caret = document.createRange();
+    caret.setStartAfter(textNode);
+    caret.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(caret);
 
-    // 4. Sync state once without re-rendering #rows.
+    // 4. Sync state once.
     const row = state.rows.find((r) => r.id === editor.dataset.row);
     const fieldIdx = Number(editor.dataset.field);
     if (row && !Number.isNaN(fieldIdx)) {
       row.fields[fieldIdx] = editor.innerHTML;
       scheduleSave();
     }
+    return true;
+  }
+
+  // Optional: simulate key-by-key typing if an editor listens to input events per char.
+  function retypeCharByCharWithCloze(reuseSame = false, delayMs = 0) {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.getRangeAt(0).collapsed) return false;
+    const range = sel.getRangeAt(0);
+    const editor = getEditor(range.commonAncestorContainer) || getEditor(sel.anchorNode);
+    if (!editor) return false;
+
+    const selectedText = range.toString();
+    if (!selectedText) return false;
+
+    const num = nextClozeNum(editor, reuseSame);
+    const wrapped = `{{c${num}::${selectedText}}}`;
+    range.deleteContents();
+
+    const targetNode = document.createTextNode("");
+    range.insertNode(targetNode);
+
+    let i = 0;
+    const step = () => {
+      if (i < wrapped.length) {
+        targetNode.data += wrapped[i++];
+        editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: wrapped[i - 1] }));
+        if (delayMs > 0) setTimeout(step, delayMs);
+        else step();
+      } else {
+        const caret = document.createRange();
+        caret.setStartAfter(targetNode);
+        caret.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(caret);
+      }
+    };
+    step();
     return true;
   }
 
@@ -283,12 +311,13 @@
 
       e.preventDefault();
       e.stopImmediatePropagation();
-      retypeSelectionWithClozeRich(isCtrlAlt);
+      retypeSelectionWithCloze(isCtrlAlt);
     },
     true
   );
 
-  window.__ankiRetypeClozeRich = retypeSelectionWithClozeRich;
+  window.__ankiRetypeCloze = retypeSelectionWithCloze;
+  window.__ankiRetypeClozeAnimated = retypeCharByCharWithCloze;
 })();
-// === END RETYPE-CLOZE RICH-FORMATTING FEATURE (CONTAINED) ===
+// === END RETYPE-CLOZE FEATURE (CONTAINED) ===
 })();
