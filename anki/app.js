@@ -106,6 +106,58 @@ const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&", "<":
         insertText(`{{c${number}::`); state.clozeOpen = number;
       }
     }
+    function focusFirstFieldOfRow(rowId) {
+  const host = $("rows");
+  const target =
+    host?.querySelector(`.card-row[data-id="${rowId}"] .editable[data-field="0"]`) ||
+    host?.querySelector(`.editable[data-field="0"]`);
+  if (!target) return false;
+  target.focus();
+  activeEditor = target;
+
+  // Move caret to the end of existing text in field 0 (or start if empty).
+  const sel = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(target);
+  range.collapse(false);
+  sel?.removeAllRanges?.();
+  sel?.addRange?.(range);
+  return true;
+}
+
+function handleEditorKeys(e) {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key === "Enter") {
+    e.preventDefault();
+    e.stopPropagation();
+
+    const editor = e.currentTarget;
+    const currentRowId = editor?.dataset?.row;
+    const idx = state.rows.findIndex((r) => r.id === currentRowId);
+    if (idx === -1) return;
+
+    // Sync current field before moving so unsaved typing isn't lost.
+    const fieldIdx = Number(editor.dataset.field);
+    if (!Number.isNaN(fieldIdx)) {
+      state.rows[idx].fields[fieldIdx] = editor.innerHTML;
+      scheduleSave();
+    }
+
+    let nextRow = state.rows[idx + 1];
+    if (!nextRow) {
+      nextRow = newRow();
+      state.rows.push(nextRow);
+      renderRows();
+      scheduleSave();
+    }
+
+    focusFirstFieldOfRow(nextRow.id);
+    return;
+  }
+
+  if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") {
+    // ...existing cloze shortcut...
+  }
+}
   }
   function scheduleSave() { state.dirty = true; setStatus("Unsaved changes"); clearTimeout(saveTimer); saveTimer = setTimeout(saveAll, 700); }
   function snapshot() {
