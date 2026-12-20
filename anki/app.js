@@ -4,7 +4,13 @@
   const state = { rows: [], selectedTag: null, editingId: null, clozeCounter: 1, clozeOpen: null, dirty: false };
   let saveTimer, toastTimer;
 
-  const escapeHtml = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const SLASH_COMMANDS = {
+    "/b": { cmd: "bold", label: "Bold" },
+    "/i": { cmd: "italic", label: "Italic" },
+    "/u": { cmd: "underline", label: "Underline" },
+  };
+
+  const escapeHtml = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&','<':'<','>':'>','"':'"',"'":'''}[c]));
   const cleanText = (s) => (s || "").trim();
   function notify(message) {
     const el = $("toast"); el.textContent = message; el.classList.add("show");
@@ -22,6 +28,62 @@
     el.dataset.placeholder = placeholder; el.setAttribute("role","textbox"); el.setAttribute("aria-multiline","true");
     el.innerHTML = value || ""; return el;
   }
+
+  function applySlashToggle(editor, row, fieldIndex, triggerChar = "") {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return false;
+    const range = sel.getRangeAt(0);
+    if (!editor.contains(range.startContainer)) return false;
+
+    if (!sel.isCollapsed) {
+      const selectedText = sel.toString().trim().toLowerCase();
+      if (SLASH_COMMANDS[selectedText]) {
+        const { cmd, label } = SLASH_COMMANDS[selectedText];
+        range.deleteContents();
+        document.execCommand(cmd, false, null);
+        row.fields[fieldIndex] = editor.innerHTML;
+        scheduleSave();
+        notify(`${label} toggled`);
+        return true;
+      }
+      return false;
+    }
+
+    const node = range.startContainer;
+    if (node.nodeType !== Node.TEXT_NODE) return false;
+
+    const before = node.textContent.slice(0, range.startOffset);
+    const match = before.match(/(?:^|\s)(\/[biu])$/i);
+    if (!match) return false;
+
+    const token = match[1].toLowerCase();
+    const spec = SLASH_COMMANDS[token];
+    if (!spec) return false;
+
+    const startOffset = before.length - match[1].length;
+    const delRange = document.createRange();
+    delRange.setStart(node, startOffset);
+    delRange.setEnd(node, range.startOffset);
+    delRange.deleteContents();
+
+    const caretRange = document.createRange();
+    caretRange.setStart(node, startOffset);
+    caretRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(caretRange);
+
+    document.execCommand(spec.cmd, false, null);
+    if (triggerChar === " ") {
+      document.execCommand("insertText", false, " ");
+    }
+
+    row.fields[fieldIndex] = editor.innerHTML;
+    scheduleSave();
+    const active = document.queryCommandState(spec.cmd);
+    notify(`${spec.label} ${active ? "on" : "off"}`);
+    return true;
+  }
+
   function renderRows() {
     const host = $("rows"); host.innerHTML = "";
     if (!state.rows.length) { host.innerHTML = '<div class="empty-state">No cards in this batch. Add a row to begin.</div>'; }
@@ -31,9 +93,23 @@
         const wrap = document.createElement("div"); wrap.className = "field-wrap";
         const editor = makeEditor(html, `Card ${index+1} · ${getNames()[fieldIndex] || "Unnamed field"}`);
         editor.dataset.row = row.id; editor.dataset.field = fieldIndex;
-        editor.addEventListener("input", () => { row.fields[fieldIndex] = editor.innerHTML; scheduleSave(); });
+        editor.addEventListener("input", (e) => {
+          if (e.inputType === "insertParagraph") {
+            applySlashToggle(editor, row, fieldIndex, "");
+          }
+          row.fields[fieldIndex] = editor.innerHTML;
+          scheduleSave();
+        });
         editor.addEventListener("paste", handlePaste);
-        editor.addEventListener("keydown", handleEditorKeys);
+        editor.addEventListener("keydown", (e) => {
+          if (e.key === " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            if (applySlashToggle(editor, row, fieldIndex, " ")) {
+              e.preventDefault();
+              return;
+            }
+          }
+          handleEditorKeys(e);
+        });
         wrap.appendChild(editor); line.appendChild(wrap);
       });
       const del = document.createElement("button"); del.className = "row-delete"; del.type = "button"; del.title = "Delete card"; del.setAttribute("aria-label","Delete card"); del.textContent = "×";
@@ -50,9 +126,6 @@
       editors[editors.length-3]?.focus();
     }
   }
-  // Infinite-feeling entry: reaching the bottom of the page adds one more
-  // blank card row. The threshold is smaller than a row's usual height so
-  // adding a row does not immediately trigger another one.
   let lastAutoAddAt = 0;
   function maybeAppendRowOnScroll() {
     const distance = document.documentElement.scrollHeight - (window.scrollY + window.innerHeight);
@@ -66,7 +139,7 @@
   function handlePaste(e) {
     const items = [...(e.clipboardData?.items || [])];
     const hasImage = items.some(item => item.type.startsWith("image/"));
-    if (!hasImage) return; // Keep the browser's rich-text paste behavior for text.
+    if (!hasImage) return;
     e.preventDefault();
     for (const item of items) {
       if (item.type.startsWith("image/")) {
@@ -96,24 +169,50 @@
     scheduleSave();
   }
   function insertText(text) { if (!activeEditor) return; document.execCommand("insertText", false, text); updateActiveEditor(); }
+
+  function getSelectedTextInEditor(editor) {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+    const range = sel.getRangeAt(0);
+    if (!editor.contains(range.commonAncestorContainer)) return null;
+    const text = sel.toString();
+    return text.trim().length > 0 ? { sel, range, text } : null;
+  }
+
   function handleEditorKeys(e) {
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") {
       e.preventDefault();
+      const editor = e.currentTarget;
+      const selection = getSelectedTextInEditor(editor);
+      const number = e.altKey ? Math.max(1, state.clozeCounter - 1) : state.clozeCounter++;
+
+      if (selection) {
+        // Words are selected: enclose the full selection in a cloze.
+        const wrapped = `{{c${number}::${selection.text}}}`;
+        selection.range.deleteContents();
+        const textNode = document.createTextNode(wrapped);
+        selection.range.insertNode(textNode);
+        selection.range.setStartAfter(textNode);
+        selection.range.collapse(true);
+        selection.sel.removeAllRanges();
+        selection.sel.addRange(selection.range);
+        state.clozeOpen = null;
+        updateActiveEditor();
+        return;
+      }
+
+      // No words selected: close if already open, otherwise open a new cloze.
       if (state.clozeOpen !== null) {
-        // Both cloze shortcuts close an open cloze when pressed again.
-        insertText("}}"); state.clozeOpen = null;
-      } else if (e.altKey) {
-        // Reuse the most recently allocated number; repeated use toggles
-        // between opening and closing the same-number cloze.
-        const number = Math.max(1, state.clozeCounter - 1);
+        if (!e.altKey) state.clozeCounter = Math.max(1, state.clozeCounter - 1);
+        insertText("}}");
+        state.clozeOpen = null;
+      } else {
         insertText(`{{c${number}::`);
         state.clozeOpen = number;
-      } else {
-        const number = state.clozeCounter++;
-        insertText(`{{c${number}::`); state.clozeOpen = number;
       }
     }
   }
+
   function scheduleSave() { state.dirty = true; setStatus("Unsaved changes"); clearTimeout(saveTimer); saveTimer = setTimeout(saveAll, 700); }
   function snapshot() {
     return { version:1, fields:getNames(), tags:$("tagInput").value, rows:state.rows, savedAt:new Date().toISOString() };
@@ -197,7 +296,6 @@
   window.addEventListener("beforeunload",()=>{if(state.dirty)saveAll();});
   const saved=loadLibrary(); renderTagTree(saved); $("cardCount").textContent=`${saved.cards.length} saved`;
   state.rows=[newRow()]; renderRows();
-  // Restore the latest working batch, if one exists.
   const latest=saved.cards[saved.cards.length-1];
   if(latest){loadCard(latest);$("editorTitle").textContent="Continue editing";setStatus("Saved locally",true);}
 })();
