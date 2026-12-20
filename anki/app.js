@@ -203,110 +203,65 @@
 
   // === BEGIN CLOZE WRAP FEATURE (CONTAINED) ===
   (() => {
-    const CLOZE_ATTR = "data-cloze-bound";
     const rowsHost = $("rows");
-    if (!rowsHost || rowsHost.getAttribute(CLOZE_ATTR)) return;
-    rowsHost.setAttribute(CLOZE_ATTR, "true");
+    if (!rowsHost || rowsHost.dataset.clozeWrapReady) return;
+    rowsHost.dataset.clozeWrapReady = "1";
 
-    let savedRange = null;
-    let savedEditor = null;
-    let savedText = "";
-
-    function isClozeShortcut(e) {
-      const mod = e.ctrlKey || e.metaKey;
-      const isC = e.code === "KeyC" || e.keyCode === 67 || (typeof e.key === "string" && e.key.toLowerCase() === "c");
-      return mod && e.shiftKey && isC;
-    }
-
-    function getEditor(node) {
+    function resolveEditor(node) {
       if (!node) return null;
       const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
       const editor = el?.closest?.(".editable");
       return editor && rowsHost.contains(editor) ? editor : null;
     }
 
-    function snapshot() {
-      const sel = window.getSelection();
-      if (!sel || sel.rangeCount === 0) return;
-      const range = sel.getRangeAt(0);
-      if (range.collapsed) return;
-      const text = range.toString();
-      if (!text.length) return;
-      const editor = getEditor(range.commonAncestorContainer) || getEditor(sel.anchorNode);
-      if (!editor) return;
-      savedRange = range.cloneRange();
-      savedEditor = editor;
-      savedText = text;
-    }
-
-    document.addEventListener("selectionchange", snapshot, true);
-    rowsHost.addEventListener("mouseup", snapshot, true);
-    rowsHost.addEventListener("keyup", snapshot, true);
-
-    function syncRow(editor) {
-      const rowId = editor?.dataset?.row;
-      const fieldIdx = Number(editor?.dataset?.field);
-      if (!rowId || Number.isNaN(fieldIdx)) return;
-      const row = state.rows.find((r) => r.id === rowId);
-      if (!row || !Array.isArray(row.fields)) return;
-      row.fields[fieldIdx] = editor.innerHTML;
-      scheduleSave();
-    }
-
     function wrapSelection(reuseNumber = false) {
       const sel = window.getSelection();
-      const liveRange = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
-      const liveText = liveRange && !liveRange.collapsed ? liveRange.toString() : "";
-      const liveEditor = liveRange && !liveRange.collapsed
-        ? (getEditor(liveRange.commonAncestorContainer) || getEditor(sel.anchorNode))
-        : null;
+      if (!sel || sel.rangeCount === 0) return false;
+      const range = sel.getRangeAt(0);
+      if (range.collapsed) return false;
 
-      const editor = liveEditor || (savedEditor?.isConnected ? savedEditor : null);
-      const range = liveEditor && liveText.length ? liveRange : savedRange;
-      const text = liveEditor && liveText.length ? liveText : savedText;
-
-      if (!editor || !range || range.collapsed || !text.length) return false;
+      const editor = resolveEditor(range.commonAncestorContainer) || resolveEditor(sel.anchorNode);
+      if (!editor) return false;
 
       const clozeNum = reuseNumber
         ? Math.max(1, state.clozeCounter - 1)
         : state.clozeCounter++;
       state.clozeOpen = null;
 
-      const openNode = document.createTextNode(`{{c${clozeNum}::`);
-      const closeNode = document.createTextNode("}}");
-      const frag = range.extractContents();
-      const wrapper = document.createDocumentFragment();
-      wrapper.append(openNode, frag, closeNode);
-      range.insertNode(wrapper);
+      const openText = document.createTextNode(`{{c${clozeNum}::`);
+      const closeText = document.createTextNode("}}");
+      const content = range.extractContents();
+      const frag = document.createDocumentFragment();
+      frag.append(openText, content, closeText);
+      range.insertNode(frag);
 
       const after = document.createRange();
-      after.setStartAfter(closeNode);
+      after.setStartAfter(closeText);
       after.collapse(true);
-      sel?.removeAllRanges?.();
-      sel?.addRange?.(after);
+      sel.removeAllRanges();
+      sel.addRange(after);
 
-      savedRange = null;
-      savedEditor = null;
-      savedText = "";
-      syncRow(editor);
+      const row = state.rows.find((r) => r.id === editor.dataset.row);
+      const fieldIdx = Number(editor.dataset.field);
+      if (row && !Number.isNaN(fieldIdx)) {
+        row.fields[fieldIdx] = editor.innerHTML;
+        scheduleSave();
+      }
       return true;
     }
 
-    function onKeydown(e) {
-      if (!isClozeShortcut(e)) return;
+    window.addEventListener("keydown", (e) => {
+      if (!(e.ctrlKey || e.metaKey) || !e.shiftKey) return;
+      if (e.code !== "KeyC" && e.key?.toLowerCase() !== "c") return;
+
       const sel = window.getSelection();
-      const hasLiveSelection = Boolean(sel && sel.rangeCount > 0 && !sel.getRangeAt(0).collapsed && sel.getRangeAt(0).toString().length);
-      const hasSavedSelection = Boolean(savedRange && !savedRange.collapsed && savedText.length && savedEditor?.isConnected);
-      if (!hasLiveSelection && !hasSavedSelection) return;
+      if (!sel || sel.rangeCount === 0 || sel.getRangeAt(0).collapsed) return;
 
       e.preventDefault();
-      e.stopPropagation();
-      if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+      e.stopImmediatePropagation();
       wrapSelection(Boolean(e.altKey));
-    }
+    }, true);
 
-    window.addEventListener("keydown", onKeydown, true);
-    document.addEventListener("keydown", onKeydown, true);
     window.__ankiClozeWrap = wrapSelection;
   })();
   // === END CLOZE WRAP FEATURE (CONTAINED) ===
