@@ -47,7 +47,9 @@
 
   function newRow(fields = ["", "", ""]) {
     return {
-      id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random()),
+      id: crypto.randomUUID
+        ? crypto.randomUUID()
+        : String(Date.now() + Math.random()),
       fields
     };
   }
@@ -106,7 +108,6 @@
         });
 
         editor.addEventListener("paste", handlePaste);
-        editor.addEventListener("keydown", handleEditorKeys);
 
         wrap.appendChild(editor);
         line.appendChild(wrap);
@@ -244,7 +245,7 @@
     }
   }
 
-  // Find editor containing a selection
+  // Find the editor containing a DOM node
   function getEditor(node) {
     if (!node) return null;
 
@@ -259,8 +260,8 @@
       : null;
   }
 
-  // Determine next cloze number
-  function nextClozeNum(editor, reuseSame) {
+  // Determine the next cloze number
+  function nextClozeNum(editor, reuseSame = false) {
     const nums = [
       ...(editor.textContent || "").matchAll(/\{\{c(\d+)::/g)
     ].map(m => Number(m[1]));
@@ -272,8 +273,7 @@
       : maxNum + 1;
   }
 
-  // Wrap selected text in a genuine Anki cloze deletion.
-  // Uses DOM ranges so the selected text is preserved.
+  // Wrap selected text in a cloze and place caret INSIDE it.
   function retypeSelectionWithCloze(reuseSame = false) {
     const sel = window.getSelection();
 
@@ -292,13 +292,12 @@
 
     const num = nextClozeNum(startEditor, reuseSame);
 
-    // Extract selected content, including any formatting.
+    // Extract selected content, preserving formatting.
     const selected = range.extractContents();
 
     const opening = document.createTextNode(`{{c${num}::`);
     const closing = document.createTextNode("}}");
 
-    // Insert the opening marker, selected content and closing marker.
     const fragment = document.createDocumentFragment();
 
     fragment.appendChild(opening);
@@ -307,17 +306,23 @@
 
     range.insertNode(fragment);
 
-    // Restore caret after the inserted cloze.
+    // Place caret immediately after "{{cN::".
     const caret = document.createRange();
-
-    const editor = startEditor;
-    caret.selectNodeContents(editor);
-    caret.collapse(false);
+    caret.setStart(opening, opening.length);
+    caret.collapse(true);
 
     sel.removeAllRanges();
     sel.addRange(caret);
 
-    // Save the updated HTML.
+    startEditor.focus();
+
+    saveEditor(startEditor);
+
+    return true;
+  }
+
+  // Save the HTML for one editor
+  function saveEditor(editor) {
     const row = state.rows.find(
       r => r.id === editor.dataset.row
     );
@@ -328,56 +333,169 @@
       row.fields[fieldIdx] = editor.innerHTML;
       scheduleSave();
     }
+  }
+
+  // Calculate caret position in editor text.
+  function getCaretTextOffset(editor, range) {
+    const beforeCaret = document.createRange();
+
+    beforeCaret.selectNodeContents(editor);
+    beforeCaret.setEnd(range.startContainer, range.startOffset);
+
+    return beforeCaret.toString().length;
+  }
+
+  // Place caret at a character offset in editor text.
+  function setCaretTextOffset(editor, targetOffset) {
+    const walker = document.createTreeWalker(
+      editor,
+      NodeFilter.SHOW_TEXT
+    );
+
+    let currentOffset = 0;
+    let node;
+
+    while ((node = walker.nextNode())) {
+      const nextOffset = currentOffset + node.textContent.length;
+
+      if (targetOffset <= nextOffset) {
+        const range = document.createRange();
+
+        range.setStart(
+          node,
+          Math.max(0, targetOffset - currentOffset)
+        );
+
+        range.collapse(true);
+
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+
+        editor.focus();
+        return true;
+      }
+
+      currentOffset = nextOffset;
+    }
+
+    const range = document.createRange();
+
+    range.selectNodeContents(editor);
+    range.collapse(false);
+
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
 
     editor.focus();
-
     return true;
   }
 
-  // Prevent other editor shortcut handlers from interfering.
-  function handleEditorKeys(e) {
-    // Cloze shortcuts are handled by the document-level
-    // capture listener below.
-  }
-
-  // Single cloze shortcut handler.
-  document.addEventListener("keydown", e => {
-    if (
-      !e.shiftKey ||
-      (e.code !== "KeyC" && e.key?.toLowerCase() !== "c")
-    ) {
-      return;
-    }
-
-    const isCtrl = e.ctrlKey || e.metaKey;
-    const isCtrlAlt = isCtrl && e.altKey;
-    const isSequential = isCtrl && !e.altKey;
-    const isAltFallback = e.altKey && !e.ctrlKey && !e.metaKey;
-
-    if (!isSequential && !isCtrlAlt && !isAltFallback) {
-      return;
-    }
-
+  // Tab inside a cloze moves the caret after its closing "}}".
+  function moveCaretOutsideCloze(editor) {
     const sel = window.getSelection();
 
-    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
-      return;
+    if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) {
+      return false;
     }
 
     const range = sel.getRangeAt(0);
 
-    const startEditor = getEditor(range.startContainer);
-    const endEditor = getEditor(range.endContainer);
+    if (getEditor(range.startContainer) !== editor) {
+      return false;
+    }
 
-    if (!startEditor || startEditor !== endEditor) {
+    const text = editor.textContent || "";
+    const caretOffset = getCaretTextOffset(editor, range);
+    const beforeCaret = text.slice(0, caretOffset);
+
+    // Find the most recent cloze opening before the caret.
+    const openIndex = beforeCaret.lastIndexOf("{{c");
+
+    if (openIndex === -1) return false;
+
+    // Check whether a closing marker already occurred.
+    const previousClose = beforeCaret.lastIndexOf("}}");
+
+    if (previousClose > openIndex) return false;
+
+    // Find the closing marker after the caret.
+    const closeIndex = text.indexOf("}}", caretOffset);
+
+    if (closeIndex === -1) return false;
+
+    // Place caret immediately after the closing braces.
+    return setCaretTextOffset(editor, closeIndex + 2);
+  }
+
+  // Keyboard handler for cloze creation and Tab navigation.
+  document.addEventListener("keydown", e => {
+    const isClozeShortcut =
+      (e.ctrlKey || e.metaKey) &&
+      e.shiftKey &&
+      !e.altKey &&
+      (e.code === "KeyC" || e.key?.toLowerCase() === "c");
+
+    const isReuseShortcut =
+      (e.ctrlKey || e.metaKey) &&
+      e.altKey &&
+      e.shiftKey &&
+      (e.code === "KeyC" || e.key?.toLowerCase() === "c");
+
+    const isAltFallback =
+      e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      e.shiftKey &&
+      (e.code === "KeyC" || e.key?.toLowerCase() === "c");
+
+    // Ctrl/Cmd + Shift + C: create next numbered cloze.
+    if (isClozeShortcut || isReuseShortcut || isAltFallback) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+
+      const sel = window.getSelection();
+
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
+        return;
+      }
+
+      const range = sel.getRangeAt(0);
+      const startEditor = getEditor(range.startContainer);
+      const endEditor = getEditor(range.endContainer);
+
+      if (!startEditor || startEditor !== endEditor) {
+        return;
+      }
+
+      retypeSelectionWithCloze(isReuseShortcut);
       return;
     }
 
-    e.preventDefault();
-    e.stopImmediatePropagation();
+    // Tab: if inside a cloze, jump outside its closing braces.
+    if (
+      e.key === "Tab" &&
+      !e.shiftKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey
+    ) {
+      const sel = window.getSelection();
 
-    retypeSelectionWithCloze(isCtrlAlt);
+      if (!sel || sel.rangeCount === 0) return;
 
+      const editor = getEditor(sel.getRangeAt(0).startContainer);
+
+      if (!editor) return;
+
+      if (moveCaretOutsideCloze(editor)) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+      }
+    }
   }, true);
 
   // Saving
